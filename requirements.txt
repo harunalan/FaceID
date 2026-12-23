@@ -1,0 +1,7 @@
+# FaceID bağımlılıkları (Python 3.11 ile test edildi). Kurulum: kurulum.ps1 (ya da pip install -r requirements.txt)
+opencv-python>=4.9
+numpy>=1.26
+# Kurumsal SSL denetimi olan ağlarda Python'un Windows sertifika deposunu kullanması için:
+truststore>=0.9
+# Hızlı model motoru (motor.py; yoksa OpenCV'ye düşer, ~%30-40 yavaş):
+onnxruntime>=1.17

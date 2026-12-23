@@ -1,0 +1,16 @@
+# ayarlar ve şifreler
+.env
+*.pem
+*.key
+# kişisel veri: yüzler, kayıtlar, yönetici hesapları
+data/
+guvenlik/
+# indirilen dosyalar
+models/
+kurulum_dosyalari/
+.venv/
+# geçici
+__pycache__/
+*.pyc
+*.lnk
+*.zip

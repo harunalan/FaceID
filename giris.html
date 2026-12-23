@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>FaceID · Giriş</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="FaceID yönetim ekranı girişi">
+<meta name="theme-color" content="#080b10">
+<meta name="faceid-csrf" content="__FACEID_CSRF_TOKEN__">
+<link rel="icon" href="data:image/svg+xml,%3Csvg%20viewBox%3D%220%200%2064%2064%22%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22%3E%3Crect%20width%3D%2264%22%20height%3D%2264%22%20rx%3D%2216%22%20fill%3D%22%2334d399%22/%3E%3C/svg%3E">
+<style>
+:root{--bg:#080b10;--panel:#10151c;--panel2:#161d26;--cizgi:#1d2530;--cizgi2:#2a3441;--fg:#eef2f6;--soluk:#91a0b2;--soluk2:#8390a1;
+  --vurgu:#3ecf8e;--kirmizi:#ff8a8a;--sari:#f2c94c}
+*{box-sizing:border-box}
+html,body{margin:0;min-height:100%;background:radial-gradient(1200px 600px at 50% -10%,#10241e 0%,var(--bg) 60%);color:var(--fg);
+  font:14px/1.5 "Segoe UI",system-ui,-apple-system,sans-serif}
+body{display:grid;place-items:center;min-height:100vh;padding:20px}
+main{width:min(400px,100%)}
+.logo{display:flex;align-items:center;gap:12px;justify-content:center;margin-bottom:22px}
+.logo i{width:42px;height:42px;border-radius:12px;background:linear-gradient(135deg,#34d399,#0ea5e9);display:grid;place-items:center;
+  font-style:normal;font-weight:800;color:#04131a;font-size:18px}
+.logo b{font-size:20px;letter-spacing:.01em}
+.logo small{display:block;color:var(--soluk);font-size:11px;letter-spacing:.12em;text-transform:uppercase;font-weight:600}
+.kutu{background:var(--panel);border:1px solid var(--cizgi2);border-radius:16px;padding:24px;box-shadow:0 30px 70px -30px #000}
+h1{font-size:18px;margin:0 0 4px}
+p.alt{color:var(--soluk);margin:0 0 18px;font-size:13px}
+label{display:block;font-size:12.5px;color:var(--soluk);margin:12px 0 5px;font-weight:600}
+.alan{position:relative}
+input{width:100%;padding:11px 12px;border-radius:10px;border:1px solid var(--cizgi2);background:var(--panel2);color:var(--fg);font:inherit}
+input:focus{outline:2px solid var(--vurgu);outline-offset:1px;border-color:transparent}
+.goster{position:absolute;right:6px;top:50%;transform:translateY(-50%);border:0;background:none;color:var(--soluk);cursor:pointer;
+  padding:6px 8px;font-size:12px;border-radius:7px}
+.goster:hover{color:var(--fg)}
+button.ana{width:100%;margin-top:20px;padding:12px;border:0;border-radius:10px;cursor:pointer;font:inherit;font-weight:700;
+  background:linear-gradient(135deg,#34d399,#0ea5e9);color:#04131a}
+button.ana:disabled{opacity:.6;cursor:wait}
+.mesaj{margin-top:14px;padding:10px 12px;border-radius:10px;font-size:13px;display:none}
+.mesaj.hata{display:block;background:rgba(255,90,90,.1);border:1px solid rgba(255,90,90,.35);color:var(--kirmizi)}
+.mesaj.bilgi{display:block;background:rgba(62,207,142,.08);border:1px solid rgba(62,207,142,.3);color:var(--vurgu)}
+.ipucu{color:var(--soluk2);font-size:12px;margin-top:6px}
+.caps{color:var(--sari);font-size:12px;margin-top:6px;display:none}
+ul.kural{margin:8px 0 0;padding-left:18px;color:var(--soluk);font-size:12.5px}
+ul.kural li.tamam{color:var(--vurgu)}
+footer{text-align:center;color:var(--soluk2);font-size:12px;margin-top:16px}
+.gizli{display:none!important}
+</style>
+</head>
+<body>
+<main>
+  <div class="logo"><i>ID</i><div><b>FaceID</b><small>Kapı erişim sistemi</small></div></div>
+
+  <form class="kutu" id="giris-form" autocomplete="on" novalidate>
+    <h1>Yönetici girişi</h1>
+    <p class="alt">Devam etmek için kullanıcı adınızı ve şifrenizi girin.</p>
+    <label for="g-ad">Kullanıcı adı</label>
+    <input id="g-ad" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="32" required>
+    <label for="g-sifre">Şifre</label>
+    <div class="alan"><input id="g-sifre" name="password" type="password" autocomplete="current-password" maxlength="128" required>
+      <button type="button" class="goster" data-goster="g-sifre" aria-label="Şifreyi göster">Göster</button></div>
+    <div class="caps" id="g-caps">Büyük harf kilidi (Caps Lock) açık.</div>
+    <button class="ana" id="g-dugme">Giriş yap</button>
+    <div class="mesaj" id="g-mesaj" role="alert" aria-live="polite"></div>
+  </form>
+
+  <footer>FaceID · bu ekrandaki tüm girişler kayıt altına alınır</footer>
+</main>
+<script>
+const $ = s => document.querySelector(s);
+const meta = ad => document.querySelector(`meta[name="${ad}"]`).content;
+const CSRF = meta("faceid-csrf");
+const p = new URLSearchParams(location.search);
+if (p.get("bitti")) mesaj("#g-mesaj", "Oturumunuz sona erdi. Lütfen yeniden giriş yapın.", "bilgi");
+if (p.get("cikis")) mesaj("#g-mesaj", "Çıkış yapıldı.", "bilgi");
+history.replaceState(null, "", "/giris");
+$("#g-ad").focus();
+
+function mesaj(sec, metin, tur = "hata") { const m = $(sec); m.textContent = metin; m.className = "mesaj " + tur; }
+document.querySelectorAll("[data-goster]").forEach(b => b.onclick = () => {
+  const i = document.getElementById(b.dataset.goster), acik = i.type === "password";
+  i.type = acik ? "text" : "password"; b.textContent = acik ? "Gizle" : "Göster"; b.setAttribute("aria-label", acik ? "Şifreyi gizle" : "Şifreyi göster");
+});
+$("#g-sifre").addEventListener("keyup", e => { $("#g-caps").style.display = e.getModifierState && e.getModifierState("CapsLock") ? "block" : "none"; });
+
+async function gonder(yol, veri) {
+  const r = await fetch(yol, {method: "POST", headers: {"Content-Type": "application/json", "X-FaceID-CSRF": CSRF},
+    body: JSON.stringify(veri), credentials: "same-origin"}).catch(() => null);
+  if (!r) return {hata: "Sunucuya ulaşılamadı."};
+  if (r.ok) return {ok: true};
+  return {hata: (await r.text()) || "Giriş yapılamadı."};
+}
+
+$("#giris-form").onsubmit = async e => {
+  e.preventDefault();
+  const ad = $("#g-ad").value.trim(), sifre = $("#g-sifre").value;
+  if (!ad || !sifre) return mesaj("#g-mesaj", "Kullanıcı adı ve şifre gerekli.");
+  $("#g-dugme").disabled = true; $("#g-dugme").textContent = "Kontrol ediliyor…";
+  const r = await gonder("/api/giris", {ad, sifre});
+  if (r.ok) { location.replace("/"); return; }
+  $("#g-dugme").disabled = false; $("#g-dugme").textContent = "Giriş yap";
+  $("#g-sifre").value = ""; $("#g-sifre").focus();
+  mesaj("#g-mesaj", r.hata);
+};
+
+</script>
+</body>
+</html>
