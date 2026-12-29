@@ -1,14 +1,13 @@
-# FaceID'yi IIS altinda calisacak sekilde TEK SEFERLIK hazirlar. Ayrinti: IIS_KURULUM.md
+# FaceID'yi IIS altinda calisacak sekilde TEK SEFERLIK hazirlar (KURULUM.cmd bunu calistirir). Ayrinti: IIS_KURULUM.md
 #
 #   1) Klasoru sunucuya kopyalayin (or. C:\inetpub\FaceID).
-#   2) IIS Manager > Sites > Add Website: Site name, Physical path = bu klasor, Binding: https (ya da http) + Host name
-#      (or. faceid.example.com) + sertifika.
-#   3) Bu dosyaya sag tik > "PowerShell ile calistir" (ya da: powershell -ExecutionPolicy Bypass -File iis_kurulum.ps1)
+#   2) IIS Manager > Sites > Add Website: Site name = faceid.example.com, Physical path = bu klasor,
+#      Binding: https / 443, Host name = faceid.example.com, SSL certificate = sirket sertifikasi.
+#   3) KURULUM.cmd dosyasina cift tiklayin (2. adimdan once de calistirilabilir: site olusana kadar bekler).
 #
-# Yaptiklari: IIS ozellikleri + HttpPlatformHandler, Python ortami (.venv) ve paketler, .env kontrolu ve alan adi
-# (FACEID_ADRES), uygulama havuzu (hep acik, bosta kapanmaz, geri donusum yok, ust uste binmez), klasor izinleri,
-# eski baslatma yontemlerinin (FaceID Bekci gorevi, baslat.ps1 ile acilmis kopya) kapatilmasi, saglik kontrolu.
-# Tekrar calistirmak zararsizdir (ayarlari yeniden uygular).
+# Yaptiklari: IIS ozellikleri + HttpPlatformHandler, Media Foundation (goruntu kitapligi icin), Python denemesi, uygulama
+# havuzu (hep acik, bosta kapanmaz, geri donusum yok, ust uste binmez), klasor izinleri, saglik kontrolu.
+# Internet gerekmez. Tekrar calistirmak zararsizdir (ayarlari yeniden uygular).
 param([string]$Site = '')
 
 Set-Location $PSScriptRoot
@@ -30,6 +29,8 @@ function Adim($m) { Write-Output "`n=== $m" }
 function Dur($m) { Write-Output "`nDURDU: $m"; Stop-Transcript | Out-Null; exit 1 }
 $inetsrv = Join-Path $env:windir 'System32\inetsrv'
 $appcmd = Join-Path $inetsrv 'appcmd.exe'
+$varsayilanAd = 'faceid.example.com'
+$sunucu = (Get-CimInstance Win32_OperatingSystem).ProductType -ne 1
 
 try {
 # ------------------------------------------------------------------ 1) IIS ozellikleri
@@ -38,7 +39,6 @@ $gerekli = (Test-Path $appcmd) -and (Test-Path (Join-Path $inetsrv 'warmup.dll')
 if ($gerekli) {
     Write-Output 'IIS ve Application Initialization kurulu'
 } else {
-    $sunucu = (Get-CimInstance Win32_OperatingSystem).ProductType -ne 1
     if ($sunucu) {
         Install-WindowsFeature Web-Server, Web-Http-Errors, Web-Http-Logging, Web-Filtering, Web-AppInit, Web-Mgmt-Console | Out-Null
     } else {
@@ -47,6 +47,23 @@ if ($gerekli) {
     }
     Write-Output 'IIS ozellikleri kuruldu'
 }
+
+# ------------------------------------------------------------------ 1b) Python ve goruntu kitapliklari (klasorun icinde)
+Adim 'Python (klasorun icinde) ve goruntu kitapliklari'
+$vpy = Join-Path $kok 'python\python.exe'
+if (-not (Test-Path $vpy)) { Dur "$vpy yok. Klasor eksik kopyalanmis: FaceID_IIS klasorunun TAMAMINI kopyalayin (paketle.ps1 hazirlar)." }
+foreach ($m in 'auraface_glintr100.onnx', 'face_detection_yunet_2023mar.onnx', 'object_detection_yolox_2022nov.onnx') {
+    if (-not (Test-Path (Join-Path $kok "models\$m"))) { Dur "models\$m yok. Klasor eksik kopyalanmis." }
+}
+if ($sunucu -and -not (Test-Path (Join-Path $env:windir 'System32\MFPlat.dll'))) {
+    Write-Output 'Windows Media Foundation kuruluyor (OpenCV bunsuz acilmaz) ...'
+    $mf = Install-WindowsFeature Server-Media-Foundation
+    if (-not $mf.Success) { Dur 'Media Foundation kurulamadi. Server Manager > Add Roles and Features > Features > Media Foundation secip kurun, sonra tekrar calistirin.' }
+    if ("$($mf.RestartNeeded)" -eq 'Yes') { Dur 'Media Foundation kuruldu ama sunucunun yeniden baslatilmasi gerekiyor. Sunucuyu uygun bir zamanda yeniden baslatip KURULUM.cmd dosyasini tekrar calistirin.' }
+}
+$v = cmd /c "`"$vpy`" -s -c `"import sys,cv2,numpy,onnxruntime;print('Python',sys.version.split()[0],'OpenCV',cv2.__version__,'onnxruntime',onnxruntime.__version__)`" 2>&1"
+if ($LASTEXITCODE) { Dur "Python ya da goruntu kitapligi acilamadi: $($v -join ' ')" }
+Write-Output "$v"
 
 # ------------------------------------------------------------------ 2) HttpPlatformHandler
 Adim 'HttpPlatformHandler (IIS, Python uygulamasini bununla calistirir)'
@@ -74,16 +91,56 @@ if (Test-Path (Join-Path $inetsrv 'httpPlatformHandler.dll')) {
 # ------------------------------------------------------------------ 3) IIS sitesi (Physical path = bu klasor)
 Adim 'IIS sitesi'
 Add-Type -Path (Join-Path $inetsrv 'Microsoft.Web.Administration.dll')
+function SiteleriBul($sm) {
+    @($sm.Sites | Where-Object {
+        $a = $_.Applications['/']
+        if ($Site) { $_.Name -eq $Site } else { $a -and ([Environment]::ExpandEnvironmentVariables($a.VirtualDirectories['/'].PhysicalPath).TrimEnd('\') -ieq $kok) }
+    })
+}
 $sm = New-Object Microsoft.Web.Administration.ServerManager
-$siteler = @($sm.Sites | Where-Object {
-    $a = $_.Applications['/']
-    if ($Site) { $_.Name -eq $Site } else { $a -and ([Environment]::ExpandEnvironmentVariables($a.VirtualDirectories['/'].PhysicalPath).TrimEnd('\') -ieq $kok) }
-})
-if ($siteler.Count -eq 0) { Dur "Physical path'i $kok olan IIS sitesi yok. Once IIS Manager'da siteyi olusturun (Add Website), sonra tekrar calistirin." }
+$siteler = @(SiteleriBul $sm)
+if ($siteler.Count -eq 0) {
+    Write-Output "Bu klasoru kullanan site henuz yok. SIMDI IIS Manager'da olusturun; bu pencere acik kalsin, kendisi devam eder:"
+    Write-Output "  Sites > Add Website"
+    Write-Output "  Site name     : $varsayilanAd"
+    Write-Output "  Physical path : $kok"
+    Write-Output "  Binding       : https, 443, Host name: $varsayilanAd, SSL certificate: sirket sertifikasi"
+    $son = (Get-Date).AddMinutes(60)
+    while ($siteler.Count -eq 0 -and (Get-Date) -lt $son) {
+        Start-Sleep 5
+        $sm = New-Object Microsoft.Web.Administration.ServerManager
+        $siteler = @(SiteleriBul $sm)
+    }
+    if ($siteler.Count -eq 0) { Dur "Bir saat icinde site olusturulmadi. Siteyi olusturup KURULUM.cmd dosyasini tekrar calistirin." }
+    Start-Sleep 3
+    $sm = New-Object Microsoft.Web.Administration.ServerManager
+    $siteler = @(SiteleriBul $sm)
+}
 if ($siteler.Count -gt 1) { Dur ("Bu klasoru kullanan birden cok site var: {0}. Hangisi oldugunu -Site <ad> ile verin." -f (($siteler | ForEach-Object Name) -join ', ')) }
 $siteAd = $siteler[0].Name
 $havuz = $siteler[0].Applications['/'].ApplicationPoolName
 Write-Output "site: $siteAd  uygulama havuzu: $havuz"
+# https baglamasi yoksa ve sunucuda bu ada uygun sertifika varsa baglama eklenir (https olmadan giris reddedilir)
+function SertifikaBul($ad) {
+    $joker = '*.' + ($ad -split '\.', 2)[1]
+    Get-ChildItem Cert:\LocalMachine\My | Where-Object {
+        $_.HasPrivateKey -and $_.NotBefore -le (Get-Date) -and $_.NotAfter -gt (Get-Date) -and
+        (@($_.DnsNameList | ForEach-Object { $_.Unicode }) | Where-Object { $_ -ieq $ad -or $_ -ieq $joker })
+    } | Sort-Object NotAfter -Descending | Select-Object -First 1
+}
+$siteNesne = $sm.Sites[$siteAd]
+$ilkAd = @($siteNesne.Bindings | Where-Object { $_.Protocol -in 'http', 'https' -and $_.Host } | ForEach-Object { $_.Host.ToLower() }) | Select-Object -First 1
+if (-not $ilkAd) { $ilkAd = $varsayilanAd }
+if (-not @($siteNesne.Bindings | Where-Object { $_.Protocol -eq 'https' }).Count) {
+    $sert = SertifikaBul $ilkAd
+    if ($sert) {
+        $siteNesne.Bindings.Add("*:443:$ilkAd", $sert.GetCertHash(), 'My', [Microsoft.Web.Administration.SslFlags]::Sni) | Out-Null
+        $sm.CommitChanges()
+        $sm = New-Object Microsoft.Web.Administration.ServerManager
+        $siteler = @(SiteleriBul $sm)
+        Write-Output "https baglamasi eklendi: $ilkAd (sertifika: $($sert.Subject), bitis $($sert.NotAfter.ToString('yyyy-MM-dd')))"
+    }
+}
 $baglar = @($siteler[0].Bindings | Where-Object { $_.Protocol -in 'http', 'https' } | ForEach-Object {
     $p = $_.BindingInformation.Split(':')
     [pscustomobject]@{ Protokol = $_.Protocol; Ip = $p[0]; Port = $p[1]; Ad = ($p[2..($p.Count - 1)] -join ':').ToLower() } })
@@ -96,53 +153,23 @@ foreach ($b in $baglar) {
     $a = if (($b.Protokol -eq 'http' -and $b.Port -eq '80') -or ($b.Protokol -eq 'https' -and $b.Port -eq '443')) { $b.Ad } else { "$($b.Ad):$($b.Port)" }
     if ($adresler -notcontains $a) { $adresler += $a }
 }
-if ($adresler.Count -eq 0) { Dur "Sitenin baglamasinda Host name (alan adi) yok. IIS Manager > site > Bindings > Edit > Host name: or. faceid.example.com yazin." }
-if (-not $https) { Write-Output 'UYARI: sitede https baglamasi yok. Sifreler ve oturum agda acik gider; https baglamasi + sertifika onerilir.' }
+if ($adresler.Count -eq 0) {
+    $adresler = @($varsayilanAd)
+    Write-Output "  Host name bos; adres olarak $varsayilanAd kullanilacak"
+}
 
-# ------------------------------------------------------------------ 4) Python ortami (.venv) ve paketler
-Adim 'Python ortami (.venv) ve paketler'
-$vpy = Join-Path $kok '.venv\Scripts\python.exe'
-$cfg = Join-Path $kok '.venv\pyvenv.cfg'
-$home_ = $null
-if (Test-Path $cfg) { $m = Select-String -LiteralPath $cfg -Pattern '^\s*home\s*=\s*(.+)$' | Select-Object -First 1; if ($m) { $home_ = $m.Matches[0].Groups[1].Value.Trim() } }
-if ((Test-Path $vpy) -and (-not $home_ -or -not (Test-Path (Join-Path $home_ 'python.exe')))) {
-    Write-Output '.venv baska bir bilgisayardan kopyalanmis; yeniden olusturuluyor'
-    Remove-Item -LiteralPath (Join-Path $kok '.venv') -Recurse -Force
+# ------------------------------------------------------------------ 4) alan adi
+Adim 'Alan adi'
+if (@($adresler | Where-Object { $_ -ne $varsayilanAd }).Count) {      # web.config'teki addan farkli: .env'ye yazilir
+    $envYol = Join-Path $kok '.env'
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    $metin = if (Test-Path $envYol) { [IO.File]::ReadAllText($envYol, $utf8) } else { '' }
+    $satir = 'FACEID_ADRES=' + ($adresler -join ',')
+    if ($metin -match '(?m)^[ \t]*FACEID_ADRES[ \t]*=') { $metin = [regex]::Replace($metin, '(?m)^[ \t]*FACEID_ADRES[ \t]*=[^\r\n]*', $satir) }
+    else { $metin = ($metin.TrimEnd("`r", "`n") + "`r`n$satir`r`n").TrimStart("`r", "`n") }
+    [IO.File]::WriteAllText($envYol, $metin, $utf8)
 }
-if (-not (Test-Path $vpy)) {
-    $py = $null
-    foreach ($aday in @('py -3.11', 'py -3', 'python')) {
-        try { $v = & cmd /c "$aday --version 2>&1"; if ($v -match 'Python 3\.(\d+)' -and [int]$Matches[1] -ge 10) { $py = $aday; Write-Output "$aday -> $v"; break } } catch {}
-    }
-    if (-not $py) { Dur 'Python 3.10+ bulunamadi. python.org/downloads adresinden Python 3.11 kurun ("Install for all users" secili) ve tekrar calistirin.' }
-    & cmd /c "$py -m venv `"$kok\.venv`""
-    if ($LASTEXITCODE) { Dur '.venv olusturulamadi' }
-    $m = Select-String -LiteralPath $cfg -Pattern '^\s*home\s*=\s*(.+)$' | Select-Object -First 1
-    $home_ = $m.Matches[0].Groups[1].Value.Trim()
-}
-& $vpy -m pip install --disable-pip-version-check -q --use-feature=truststore -r requirements.txt
-if ($LASTEXITCODE) { Dur 'paketler kurulamadi (internet / vekil sunucu ayarlarini kontrol edin)' }
-Write-Output "Python: $home_  (paketler tamam)"
-& $vpy -X utf8 modelleri_indir.py
-if ($LASTEXITCODE) { Dur 'modeller indirilemedi (yukaridaki HATA satirina bakin)' }
-
-# ------------------------------------------------------------------ 5) .env ve alan adi
-Adim '.env ayar dosyasi'
-$envYol = Join-Path $kok '.env'
-if (-not (Test-Path $envYol)) {
-    Copy-Item (Join-Path $kok '.env.ornek') $envYol
-    Dur ".env olusturuldu (.env.ornek kopyasi). Simdi $envYol dosyasini doldurun (kamera adresi, kapi) ve bu betigi tekrar calistirin."
-}
-$utf8 = New-Object System.Text.UTF8Encoding($false)
-$metin = [IO.File]::ReadAllText($envYol, $utf8)
-$satir = 'FACEID_ADRES=' + ($adresler -join ',')
-if ($metin -match '(?m)^[ \t]*FACEID_ADRES[ \t]*=.*$') { $metin = [regex]::Replace($metin, '(?m)^[ \t]*FACEID_ADRES[ \t]*=.*$', $satir) }
-else { $metin = $metin.TrimEnd("`r", "`n") + "`r`n$satir`r`n" }
-[IO.File]::WriteAllText($envYol, $metin, $utf8)
-Write-Output "$satir  (.env'e yazildi)"
-$env:PYTHONIOENCODING = 'utf-8'
-& $vpy -X utf8 kontrol.py --ag
-if ($LASTEXITCODE) { Dur 'ayar/ag dogrulamasi basarisiz (yukaridaki SORUNLAR listesi; .env duzeltip tekrar calistirin)' }
+Write-Output ($adresler -join ', ')
 
 # ------------------------------------------------------------------ 6) eski baslatma yontemleri
 Adim 'Eski baslatma yontemleri (IIS ile ayni anda calismamali)'
@@ -180,6 +207,7 @@ $ap.ManagedRuntimeVersion = ''
 $ap.StartMode = 'AlwaysRunning'
 $ap.Enable32BitAppOnWin64 = $false
 $ap.ProcessModel.IdleTimeout = [TimeSpan]::Zero
+$ap.ProcessModel.LoadUserProfile = $true            # cihaz sifreleri bu hesabin Windows korumasiyla (DPAPI) saklanir
 $ap.Recycling.PeriodicRestart.Time = [TimeSpan]::Zero
 $ap.Recycling.PeriodicRestart.Schedule.Clear()
 $ap.Recycling.DisallowOverlappingRotation = $true
@@ -196,6 +224,8 @@ foreach ($bolum in 'system.webServer/handlers', 'system.webServer/httpPlatform',
 $c = cmd /c "`"$appcmd`" list config `"$siteAd/`" -section:system.webServer/handlers 2>&1"
 if ($LASTEXITCODE) { Dur "web.config bolumleri acilamadi: $c" }
 Write-Output 'web.config bolumleri bu site icin acik'
+# 'Server: Microsoft-IIS' basligi gizlensin (eski surumlerde bu ayar yok; olmazsa onemli degil)
+cmd /c "`"$appcmd`" set config `"$siteAd/`" -section:system.webServer/security/requestFiltering /removeServerHeader:true /commit:apphost >nul 2>&1" | Out-Null
 $kimlik = switch ($ap.ProcessModel.IdentityType.ToString()) {
     'LocalSystem' { 'NT AUTHORITY\SYSTEM' } 'LocalService' { 'NT AUTHORITY\LOCAL SERVICE' }
     'NetworkService' { 'NT AUTHORITY\NETWORK SERVICE' } 'SpecificUser' { $ap.ProcessModel.UserName }
@@ -210,8 +240,7 @@ function Izin($yol, $hak) { & icacls "$yol" /grant "${kimlik}:(OI)(CI)$hak" /T /
 Izin $kok 'RX'                                 # kod, modeller, .env okunur
 Izin (Join-Path $kok 'data') 'M'               # kayitlar, fotograflar, gunlukler yazilir
 Izin (Join-Path $kok 'guvenlik') 'M'           # yonetici hesaplari
-Izin $home_ 'RX'                               # Python'un kendisi (.venv bunu kullanir)
-Write-Output "$kimlik : klasor okuma, data ve guvenlik yazma, Python okuma"
+Write-Output "$kimlik : klasor okuma, data ve guvenlik yazma"
 
 # ------------------------------------------------------------------ 9) baslat ve dogrula
 Adim 'Baslatma ve saglik kontrolu'
@@ -224,34 +253,46 @@ if ($sm.Sites[$siteAd].State -ne 'Started') {
     try { $sm.Sites[$siteAd].Start() | Out-Null }
     catch { Dur ("Site baslatilamadi: {0}. Genelde sitenin portunu baska bir program kullaniyordur (netstat -ano ile bakin) ya da ayni port+alan adini baska bir IIS sitesi kullaniyordur." -f $_.Exception.Message) }
 }
-$bag = $baglar | Sort-Object { $_.Protokol -ne 'http' } | Select-Object -First 1
-$ip = if ($bag.Ip -in '*', '') { '127.0.0.1' } else { $bag.Ip }
-$url = "$($bag.Protokol)://${ip}:$($bag.Port)/api/saglik"
-$hostBaslik = if (($bag.Protokol -eq 'http' -and $bag.Port -eq '80') -or ($bag.Protokol -eq 'https' -and $bag.Port -eq '443')) { $bag.Ad } else { "$($bag.Ad):$($bag.Port)" }
-if ($bag.Protokol -eq 'https') {
-    if (-not ('FaceIDKurulumSertifika' -as [type])) {
-        Add-Type 'using System.Net; using System.Security.Cryptography.X509Certificates; public class FaceIDKurulumSertifika : ICertificatePolicy { public bool CheckValidationResult(ServicePoint s, X509Certificate c, WebRequest r, int p) { return r.RequestUri.Host == "127.0.0.1"; } }'
+if (-not ('FaceIDSaglik' -as [type])) { Add-Type -TypeDefinition @'
+using System; using System.IO; using System.Net.Security; using System.Net.Sockets; using System.Security.Authentication; using System.Text;
+public static class FaceIDSaglik {   // sitenin kendisine, alan adiyla sorar (DNS kaydi henuz yoksa da calisir); sertifika burada denetlenmez
+    public static string Sor(string ip, int port, bool https, string ad, string baslik) {
+        using (var c = new TcpClient()) {
+            c.Connect(ip, port); c.ReceiveTimeout = 60000; c.SendTimeout = 10000; Stream s = c.GetStream();
+            if (https) { var t = new SslStream(s, false, (a, b, d, e) => true); t.AuthenticateAsClient(ad, null, SslProtocols.Tls12, false); s = t; }
+            var q = Encoding.ASCII.GetBytes("GET /api/saglik HTTP/1.1\r\nHost: " + baslik + "\r\nConnection: close\r\n\r\n"); s.Write(q, 0, q.Length); s.Flush();
+            return new StreamReader(s, Encoding.UTF8).ReadLine() ?? "";
+        }
     }
-    [Net.ServicePointManager]::CertificatePolicy = New-Object FaceIDKurulumSertifika
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 }
-Write-Output "bekleniyor: $url (Host: $hostBaslik) - modeller yuklenirken 1-2 dakika surebilir"
-$tamam = $false
-for ($i = 0; $i -lt 60 -and -not $tamam; $i++) {
-    try {
-        $r = Invoke-WebRequest -UseBasicParsing $url -Headers @{ Host = $hostBaslik } -TimeoutSec 10
-        if ($r.StatusCode -eq 200) { $tamam = $true }
-    } catch { Start-Sleep 3 }
+'@ }
+$bag = $baglar | Sort-Object { $_.Protokol -ne 'https' } | Select-Object -First 1
+$ip = if ($bag.Ip -in '*', '') { '127.0.0.1' } else { $bag.Ip }
+$ad = if ($bag.Ad) { $bag.Ad } else { ($adresler[0] -split ':')[0] }
+$hostBaslik = if (($bag.Protokol -eq 'http' -and $bag.Port -eq '80') -or ($bag.Protokol -eq 'https' -and $bag.Port -eq '443')) { $ad } else { "${ad}:$($bag.Port)" }
+Write-Output "bekleniyor: $($bag.Protokol)://$hostBaslik/ - modeller yuklenirken 1-2 dakika surebilir"
+$tamam = $false; $sonYanit = ''
+$bitis = (Get-Date).AddMinutes(4)
+while (-not $tamam -and (Get-Date) -lt $bitis) {
+    try { $sonYanit = [FaceIDSaglik]::Sor($ip, [int]$bag.Port, $bag.Protokol -eq 'https', $ad, $hostBaslik) } catch { $sonYanit = $_.Exception.GetBaseException().Message }
+    if ($sonYanit -match '^HTTP/1\.[01] 200') { $tamam = $true } else { Start-Sleep 3 }
 }
-if (-not $tamam) { Dur "FaceID IIS altinda cevap vermedi. Hata ayrintisi: $kok\data\log\iis_*.log ve galeri_hata kayitlari; IIS Manager > site > Browse ile deneyin." }
+if (-not $tamam) { Dur "FaceID IIS altinda cevap vermedi (son yanit: $sonYanit). Hata ayrintisi: $kok\data\log\iis_*.log ve galeri_hata kayitlari; IIS Manager > site > Browse ile deneyin." }
 Write-Output 'FaceID IIS altinda calisiyor'
 
 $ilk = $adresler[0]
 Write-Output "`nKURULUM BITTI. Adres: $(if ($https) { 'https' } else { 'http' })://$ilk/"
-if (-not (Test-Path (Join-Path $kok 'guvenlik\yoneticiler.json'))) {
-    Write-Output "ILK YONETICI (bu sunucuda, bir kez): $vpy yonetici.py ekle <ad>   (sifre ilk giriste degistirilir)"
+if (-not $https) {
+    Write-Output "`n*** GIRIS YAPILAMAZ: sitede https yok ve sunucuda $ilkAd icin uygun sertifika bulunamadi."
+    Write-Output '*** IIS Manager > site > Bindings > Add > https, 443, Host name + SSL certificate ekleyin, sonra KURULUM.cmd dosyasini tekrar calistirin.'
 }
-Write-Output 'Kapi modu ilk acilista DENEME''dir; kapiyla deneme yapmadan Aktif''e gecmeyin.'
+try { [Net.Dns]::GetHostEntry(($ilk -split ':')[0]) | Out-Null } catch { Write-Output "`nNOT: $ilk DNS'te bulunamadi. Bilgi islem bu ada sunucunun IP adresini tanimlamali." }
+if (-not (Test-Path (Join-Path $kok 'guvenlik\yoneticiler.json'))) {
+    Write-Output "`nILK YONETICI (bu sunucuda, bir kez): $vpy yonetici.py ekle <ad>"
+}
+Write-Output "`nSIRADAKI: 1) Eski bilgisayardaki FaceID'yi kapatin (ikisi birlikte calisirsa kapi iki kez acilir)."
+Write-Output '          2) Giris yapip Cihazlar sayfasindan kamera, kapi ve (varsa) Luxriot bilgilerini bir kez yazin (sifreler guvenlik geregi tasinmaz).'
+Write-Output "          3) Kapi modu DENEME'dir; goruntuyu gorup deneme yaptiktan sonra Aktif'e gecin."
 Write-Output 'Yeniden baslatmak icin: IIS Manager > Application Pools > havuz > Recycle (baslat.ps1 KULLANMAYIN).'
 } catch {
     Write-Output "`nHATA: $($_.Exception.Message)"

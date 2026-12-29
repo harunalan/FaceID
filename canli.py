@@ -1,6 +1,6 @@
 """Canlı izleme: kamera yayını -> kişi takibi -> çizgi geçişi -> yüz tanıma.
 
-- Kaynak: RTSP/HTTP, USB kamera, video dosyası ya da Luxriot (kamera.py).
+- Kaynak: IP kamera (rtsp.py), Luxriot (arsiv.py) ya da .env KAMERA_KAYNAK (kamera.py: USB, MJPEG, video dosyası).
 - Okuyucu AYRI İŞLEMDE (okuyucu.py) en yeni kareyi paylaşılan belleğe yazar. İşleyici boştaki ilk anında en yeni
   kareyi işler. Model çalıştırma: motor.py (onnxruntime).
 - Kişiler YOLOX ile bulunur, basit IoU takibiyle izlenir; ayak noktası çizgiyi geçince "geçiş" olayı açılır.
@@ -26,7 +26,7 @@ import numpy as np
 import birlestir
 import ayarlar
 import cihazlar
-import kamera as kamera_kaynagi
+import rtsp
 import kapi
 import motor
 import okuyucu
@@ -52,8 +52,15 @@ def _ilgi_bolge():
         return None
     p = [int(x) for x in v.split(",")]
     if len(p) != 4 or not (0 <= p[0] < p[2] and 0 <= p[1] < p[3]):
-        raise ValueError(".env: FACEID_ILGI_BOLGE x0,y0,x1,y1 biçiminde olmalı (x0<x1, y0<y1)")
+        raise ValueError("FACEID_ILGI_BOLGE x0,y0,x1,y1 biçiminde olmalı (x0<x1, y0<y1)")
     return p
+
+
+def ayar_yenile():
+    """Arayüzden değişen arama bölgesi ve saklama süreleri yeniden başlatmadan geçerli olur."""
+    global ILGI_BOLGE, KLIP_GUN, FOTO_GUN, KAYITSIZ_SAAT
+    ILGI_BOLGE = _ilgi_bolge()
+    KLIP_GUN, FOTO_GUN, KAYITSIZ_SAAT = (ayarlar.tamsayi(a) for a in ("FACEID_VIDEO_GUN", "FACEID_FOTO_GUN", "FACEID_KAYITSIZ_SAAT"))
 
 
 ILGI_BOLGE = _ilgi_bolge()        # sadece ANA kamerada; kişi bu bölgede aranır (YOLOX girişi büyür, boş duvar atlanır)
@@ -71,6 +78,8 @@ TEKRAR_SAPMA = 34.0      # yeniden bulunan noktaların şablondan ortalama sapma
 CANLI_MIN_GEN = 28       # yüz genişliği (px)
 IZ_KOPMA_SN = 1.5        # bu kadar görülmeyen iz biter
 TAHMIN_ESIK = 1.25       # kare seyrekleşince: kişinin hızına göre tahmin edilen yere bu kadar (kutu boyu) yakın tespit aynı kişi
+SIFRE_RED = "kamera şifresi kabul edilmedi"
+KAMERA_YOK = "kamera bağlanmadı"
 AKIS_DONMA_SN = 5.0      # bu kadar yeni kare gelmezse yayın donmuş sayılır, yeniden bağlanılır
 OLAY_KAPANIS_SN = 4.0    # geçişten sonra en fazla bu kadar daha yüz toplanır
 # Gölge kapı kuralı: 0.53 üstü güvenilir, 0.46-0.53 arası belirsizdir. Kural: skor >= YUKSEK ise açar; GRI..YUKSEK arasında ancak ikinci adaydan
@@ -90,9 +99,13 @@ KLIP_ONCE_MAX = 12       # kayıt, kişinin ilk görüldüğü andan başlar ama
 KAYITSIZ = "__kayitsiz"
 YUZSUZ = "__yuzsuz"       # kişinin yüzü hiç görünmedi (arkası dönük, başı eğik): doğru/yanlış sayılmaz
 KOTU = "__kotu"           # görüntü tanınamayacak kadar kötü: doğru/yanlış sayılmaz, tanımaya girmez
+CIKAN_BAS_PAY = 0.12             # izi çizginin boyunun bu kadarından daha içeride başlayan kişi "çıkan" sayılır; yüzü taranmaz
+CIKAN_DONUS_PAY = 0.25           # çıkan kişi geri dönerse, çizgiyi boyunun bu kadarı geçince giriş sayılır (çizgide duraksama giriş değildir)
 CIZGI_PAY = 0.12         # çizgi uçlarından bu oran kadar taşan geçişler de sayılır
 # Çalışma günleri/saatleri: takvim.py (data/takvim.json, arayüzden ayarlanır; yoksa .env FACEID_CALISMA_*). Dışında kamera kapalı.
 BOS_ARALIK_SN = 0.5      # kimse yokken ve hareket yokken görüntü bu aralıkla yenilenir (kişi tespiti yapılmaz)
+SEYREK_SONRA_SN = 5.0    # hareket var ama bu süredir kişi bulunmuyorsa (ağaç, ekran, ışık) kişi tespiti seyrekleşir ...
+SEYREK_ARALIK_SN = 0.25  # ... bu aralıkla yapılır; kişi görülünce hemen her kareye döner (tek kamera 3 çekirdek harcıyordu)
 HAREKET_ORAN = 0.002     # küçültülmüş karede değişen piksel oranı bunun üstündeyse hareket var
 # Saklama: her saat kontrol edilir, süresi dolan kendiliğinden silinir.
 KLIP_GUN = ayarlar.tamsayi("FACEID_VIDEO_GUN")   # kısa geçiş videoları (.env)
@@ -108,6 +121,9 @@ SABLON = np.array([[38.2946, 51.6963], [73.5318, 51.5014], [56.0252, 71.7366],
 # Skor -> "% emin" (işaretli geçişler + kayıtsız-kişi benzetimi üzerinde lojistik uyum;
 # 0.43 -> ~%55, 0.45 -> ~%80, 0.50 ve üstü -> ~%99.)
 GUVEN_A, GUVEN_B = 65.87, -28.13
+
+
+ETIKET_MIN_GUVEN = 70            # canlı görüntüde kişinin üstüne isim yazmak için en düşük ihtimal (%); kapı ve kayıt kuralını etkilemez
 
 
 def _ascii(m):
@@ -126,6 +142,16 @@ def seviye(skor):
     """Arayüzde gösterilen tanıma gücü. Yüzde yanıltıcı olabilir: 0.46-0.53 arası %90-99 görünür ama güvenilir
     değildir. Sınırlar kapı kuralıyla (GOLGE_*) aynı; kapı kararı değişmez."""
     return "guclu" if (skor or 0) >= GOLGE_YUKSEK else "belirsiz" if (skor or 0) >= GOLGE_GRI else "zayif"
+
+
+def seviye_gecis(isim, skor, ikinci, yuz, golge=None):
+    """Geçişin gösterilen gücü: belirsiz bölgede kapı kuralı (fark + yüz sayısı) tuttuysa "iyi", tutmadıysa
+    "belirsiz". golge: kuralın geçiş anındaki sonucu; son değerler sonradan değişse de yazı kapı kararıyla aynı kalır."""
+    s = seviye(skor)
+    if s != "belirsiz" or not isim:
+        return s
+    tuttu = golge.get("acar") and golge.get("isim") == isim if golge else Canli._golge_kural(skor, ikinci, yuz)[0]
+    return "iyi" if tuttu else s
 
 
 def _ayar_oku():
@@ -179,31 +205,51 @@ def galeri_sifirla():
     _GALERI["t"] = 0.0
 
 
-def tek_kare(kaynak, zaman_asimi=15):
-    """Cihazlar sayfasındaki "Görüntüyü dene": kameranın tek canlı karesi (JPEG, 960 genişlik)."""
-    kaynak = kamera_kaynagi.dogrula(kaynak)
-    cap = kamera_kaynagi.ac(kaynak, zaman_asimi, zaman_asimi)
-    try:
-        ok, kare = cap.read()
-    finally:
-        cap.release()
-    if not ok:
-        raise ConnectionError("Kameradan görüntü alınamadı")
+def _onizleme(kare):
     o = GOSTER_GEN / kare.shape[1]
     kare = cv2.resize(kare, None, fx=o, fy=o, interpolation=cv2.INTER_AREA)
     return cv2.imencode(".jpg", kare, [cv2.IMWRITE_JPEG_QUALITY, 82])[1].tobytes(), kare.shape[1], kare.shape[0]
 
 
+def tek_kare_rtsp(ayar):
+    """"Görüntüyü dene", RTSP kamera: (jpeg, genişlik, yükseklik, bulunan yayın adresi)."""
+    kare, yol = rtsp.tek_kare(cv2, ayar)
+    return (*_onizleme(kare), yol)
+
+
+def tek_kare(luxriot, zaman_asimi=15):
+    """Cihazlar sayfasındaki "Görüntüyü dene": Luxriot'tan o kameranın tek canlı karesi (JPEG, 960 genişlik)."""
+    if not str(luxriot).isdigit():
+        raise ValueError("Luxriot kamera numarası bir sayı olmalı.")
+    arsiv = Arsiv(kamera=luxriot)
+    tok = str(uuid.uuid4())
+    arsiv._acici().open(f"{arsiv.url}/live/{int(luxriot)}/addStreamToken?stream=mainStream&token={tok}", timeout=zaman_asimi).read()
+    cap = cv2.VideoCapture(f"{arsiv.url}/retrieveLiveStreamByToken?token={tok}", cv2.CAP_FFMPEG,
+                           [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, zaman_asimi * 1000, cv2.CAP_PROP_READ_TIMEOUT_MSEC, zaman_asimi * 1000])
+    try:
+        ok, kare = cap.read()
+    finally:
+        cap.release()
+    if not ok:
+        raise ConnectionError(f"{luxriot} numaralı kameradan görüntü alınamadı")
+    return _onizleme(kare)
+
+
 class Canli:
     def __init__(self, kamera=None):
-        """kamera: cihazlar.py kaydı; None = ana kamera (.env KAMERA_KAYNAK, otomatik kapı tetiği bunda)."""
+        """kamera: cihazlar.py kaydı; None = ana kamera (otomatik kapı tetiği bunda)."""
         kam = kamera or cihazlar.ana_kamera()
         self.kid = kam["id"]
         self.ana = self.kid == cihazlar.ANA
-        self.kaynak = kam["kaynak"]
+        self.luxriot = str(kam["luxriot"])
+        self.kaynak = kam.get("kaynak") or "luxriot"   # rtsp | luxriot | hibrit (Cihazlar sayfası)
+        self.rtsp = kam.get("rtsp")              # ek kameranın RTSP kaydının sürümü (değişince yeniden bağlanılır)
+        self._yeniden = False                    # bağlantı ayarı değişti: okuyucu işlemi yeni ayarla başlatılsın
+        self._sifre_red = False                  # kamera RTSP şifresini reddetti: ayar değişene kadar yeniden denenmez
         self.ad = kam["ad"]
         self.taraf = kam.get("taraf") if kam.get("taraf") in TARAF_NOKTA else "alt"
         self.etkin = kam.get("etkin", True)
+        self.calisma = cihazlar.calisma(kam)     # izle | tani | kapi (kamera sayfasındaki çalışma ayarı)
         self.bagli_kapi = kam.get("kapi")
         self.otomatik_kapi = None                # otomatik açılacak kapının id'si (yoksa None): bkz. kapi_esitle
         self.kapi_esitle()
@@ -213,10 +259,10 @@ class Canli:
         (KLASOR / "imza").mkdir(exist_ok=True)
         if self.ana:
             ayar, sorun = ayarlar.json_oku(AYAR)
-            self.cizgi = ayar.get("cizgi", VARSAYILAN_CIZGI)
+            self.cizgi, self.yon = ayar.get("cizgi", VARSAYILAN_CIZGI), ayar.get("yon")
             _SISTEM["acik"] = not sorun and ayar.get("sistem_acik", True)     # dosya okunamıyorsa kapalı başlar. Ana anahtar (arayüzün en üstü): kapalıyken takip/yüz/kapı yok
         else:
-            self.cizgi = kam.get("cizgi") or VARSAYILAN_CIZGI
+            self.cizgi, self.yon = kam.get("cizgi") or VARSAYILAN_CIZGI, kam.get("yon")
         self._uyan = threading.Event()
         with _ORTAK_KILIT:
             if _ORTAK["olaylar"] is None:
@@ -239,6 +285,7 @@ class Canli:
         self.son_kare, self.son_kare_t = None, 0.0
         self.goruntu, self.goruntu_no = None, 0       # arayüze giden işaretli JPEG
         self.goruntu_kosul = threading.Condition()
+        self._kucuk = (None, None)                    # (goruntu_no, küçük JPEG): çoklu kamera ızgarası
         self.izler, self.sonraki_iz = [], 0
         self.durum = {"baglanti": "başlıyor", "fps": 0.0, "gecikme": 0.0, "kisi": 0}
         self._galeri = []
@@ -273,6 +320,13 @@ class Canli:
         if self.ana:                     # saklama süresi / şablon bakımı tek yerden (ortak veri)
             threading.Thread(target=self._temizlik_dongusu, daemon=True, name="canli-temizlik").start()
 
+    def baglanti_yenile(self, kaynak=None):
+        """Bağlantı ayarı arayüzden değişti: servis yeniden başlamadan yeni ayarla bağlan."""
+        self.kaynak = kaynak or self.kaynak
+        self._sifre_red = False
+        self._yeniden = True
+        self._uyan.set()
+
     def durdur(self):
         """Kamera Cihazlar sayfasından kaldırıldı / kapatıldı: okuma ve işleme iş parçacıkları kendiliğinden biter."""
         self._calis = False
@@ -282,20 +336,40 @@ class Canli:
         if self in _ORNEKLER:
             _ORNEKLER.remove(self)
 
-    def ozet(self):
+    def olay_kamerasi(self, dosya):
+        """Geçiş dosyasının ("canli/yuz/x.jpg", "canli/klip/x") ait olduğu kamera; bilinmiyorsa None (standart kullanıcı göremez)."""
+        with self.kilit:
+            o = next((o for o in self.olaylar if dosya in (o.get("resim"), o.get("klip"))), None)
+        return (o.get("kamera") or cihazlar.ANA) if o else None
+
+    def kucuk_kare(self, gen=480):
+        """Izgara görünümü için küçültülmüş son kare. Aynı kare tüm izleyicilere bir kez hazırlanır."""
+        with self.goruntu_kosul:
+            jpg, no = self.goruntu, self.goruntu_no
+        if jpg is None:
+            return None
+        if self._kucuk[0] != no:
+            g = cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_REDUCED_COLOR_2)
+            g = cv2.resize(g, (gen, max(1, round(g.shape[0] * gen / g.shape[1]))), interpolation=cv2.INTER_AREA)
+            self._kucuk = (no, cv2.imencode(".jpg", g, [cv2.IMWRITE_JPEG_QUALITY, 72])[1].tobytes())
+        return self._kucuk[1]
+
+    def ozet(self, tek=False):
+        """tek=True: yalnız bu kameranın geçişleri ve sayaçları; False: tüm kameralar (kişi / geçiş sayfaları)."""
         bugun = datetime.now().strftime("%Y-%m-%d")
         with self.kilit:
-            gelen = [o for o in self.olaylar if o["yon"] == "geliyor"]   # eski "uzaklaşan" kayıtları gösterilmez
+            gelen = [o for o in self.olaylar if o["yon"] == "geliyor"    # eski "uzaklaşan" kayıtları gösterilmez
+                     and (not tek or (o.get("kamera") or cihazlar.ANA) == self.kid)]
             olaylar = [self._gosterim(o) for o in gelen[-300:]]
             b = [o for o in gelen if o["tarih"] == bugun]
         ek_kapilar = [{"id": k["id"], "ad": k["ad"], "etkin": k["etkin"], "mod": k.get("mod", "elle")} for k in cihazlar.oku()["kapilar"]]
         kameralar = [{"id": c.kid, "ad": c.ad, "ana": c.ana, "baglanti": c.durum.get("baglanti"), "kapi": c.bagli_kapi}
                      for c in sorted(_ORNEKLER, key=lambda c: (not c.ana, c.ad.casefold()))]
-        return {"durum": self.durum, "cizgi": self.cizgi, "calisma": takvim.bugun_metin(), "sonraki_acilis": takvim.sonraki_acilis(),
-                "kamera": {"id": self.kid, "ad": self.ad, "ana": self.ana, "kaynak": kamera_kaynagi.goster(self.kaynak), "taraf": self.taraf,
-                           "boyut": list(self.boyut), "kapi": self.bagli_kapi, "otomatik_kapi": self.otomatik_kapi},
+        return {"tek": tek, "durum": self.durum, "cizgi": self.cizgi, "yon": [round(v) for v in self._kamera_noktasi()], "calisma": takvim.bugun_metin(), "sonraki_acilis": takvim.sonraki_acilis(),
+                "kamera": {"id": self.kid, "ad": self.ad, "ana": self.ana, "luxriot": self.luxriot, "taraf": self.taraf,
+                           "boyut": list(self.boyut), "kapi": self.bagli_kapi, "calisma": self.calisma, "otomatik_kapi": self.otomatik_kapi},
                 "kameralar": kameralar,
-                "kapi": {"ad": kapi.KAPI, "mod": kapi.ayar()["mod"], "bekleme_sn": kapi.BEKLEME_SN, "min_guven": kapi.MIN_GUVEN, "seviye": [GOLGE_GRI, GOLGE_YUKSEK], "bekleme_aralik": kapi.BEKLEME_ARALIK, "guven_aralik": kapi.GUVEN_ARALIK, "kapi_hazir": kapi.HAZIR,
+                "kapi": {"ad": kapi.KAPI, "mod": kapi.ayar()["mod"], "bekleme_sn": kapi.BEKLEME_SN, "min_guven": kapi.MIN_GUVEN, "seviye": [GOLGE_GRI, GOLGE_YUKSEK], "bekleme_aralik": kapi.BEKLEME_ARALIK, "guven_aralik": kapi.GUVEN_ARALIK, "kapi_hazir": kapi.acilabilir(),
                          "ek": ek_kapilar, "kayitlar": kapi.son_kayitlar(12)}, "olaylar": olaylar[::-1],
                 "sayac": {"toplam": len(b), "tanindi": sum(self._kesin(o) for o in b),
                           "taninmadi": sum(not self._kesin(o) and o["yuz_sayisi"] > 0 for o in b),
@@ -321,7 +395,8 @@ class Canli:
     def _gosterim(self, o):
         """Arayüze giden olay. Eşiğin altındaki tahmin "tanındı" gibi gösterilmez: isim boş, en yakın kişi + % ayrıca.
         Kayıttaki veri (olaylar.json) değişmez; doğru/yanlış hesabı ve öğrenme eskisi gibi çalışır."""
-        d = dict(o, guven=guven(o.get("skor")), seviye=seviye(o.get("skor")))
+        d = dict(o, guven=guven(o.get("skor")), seviye=seviye_gecis(
+            o.get("isim"), o.get("skor"), o.get("ikinci_skor"), o.get("yuz_sayisi") or 0, o.get("golge")))
         d.setdefault("kamera", cihazlar.ANA)
         if d.get("kontrol") == "dogru" and d.get("isim") and not d.get("gercek"):
             d["gercek"] = d["isim"]                  # eski biçim: "doğru" onayı kişiyi ayrıca yazmıyordu
@@ -329,15 +404,24 @@ class Canli:
             d["en_yakin"], d["isim"], d["dusuk_guven"] = d["isim"], None, True
         return d
 
-    def cizgi_ayarla(self, cizgi):
+    def cizgi_ayarla(self, cizgi, yon):
+        """Geçiş çizgisi + giriş yönü (çizginin girenlerin geçtiği tarafında bir nokta) birlikte kaydedilir."""
         c = cihazlar.cizgi_dogrula(cizgi)
+        yon = cihazlar.yon_dogrula(yon, c)
         if not all(p[1] <= self.boyut[1] for p in c):
             raise ValueError("Geçersiz çizgi.")
         if self.ana:
-            self._ayar_yaz(cizgi=c)
+            self._ayar_yaz(cizgi=c, yon=yon)
         else:
-            cihazlar.kamera_guncelle({"id": self.kid, "cizgi": c})
-        self.cizgi = c
+            cihazlar.kamera_guncelle({"id": self.kid, "cizgi": c, "yon": yon})
+        self.cizgi_uygula(c, yon)
+
+    def cizgi_uygula(self, cizgi, yon):
+        if (cizgi, yon) == (self.cizgi, self.yon):
+            return
+        self.cizgi, self.yon = cizgi, yon
+        for iz in list(self.izler):                  # eski çizgiye göre "uzakta" sayılan kişi yeni çizgide geçmiş görünmesin
+            iz.pop("son_uzak", None)
 
     def _ayar_yaz(self, **k):
         a = _ayar_oku()
@@ -406,6 +490,21 @@ class Canli:
             _yaz(OLAYLAR, self.olaylar)
         galeri_sifirla()                        # yeni işaret hemen tanımaya girsin
 
+    def kisi_adlandir(self, eski, yeni):
+        """Kişinin adı değişti: canlı geçişleri ve yüz şablonu yeni ada taşınır."""
+        with self.kilit:
+            degisti = False
+            for o in self.olaylar:
+                for y in (o, o.get("golge") or {}):
+                    for a in ("isim", "gercek", "en_yakin"):
+                        if y.get(a) == eski:
+                            y[a] = yeni
+                            degisti = True
+            if degisti:
+                _yaz(OLAYLAR, self.olaylar)
+            sablon.adlandir(eski, yeni)
+        galeri_sifirla()
+
     def yeni_kisi_ekle(self, isim, idler):
         """Kullanıcının seçtiği kayıtsız canlı geçişleri yerel tanıma galerisine alır."""
         with self.kilit:
@@ -459,18 +558,27 @@ class Canli:
     def _oku_islem(self):
         """Yayını ayrı okuyucu işleminden (okuyucu.py) al: mesai/ana anahtar sürdükçe en yeni kareyi işleyiciye ver.
         Kare zamanı = okuyucunun kareyi çözdüğü an (ana işlem takılsa da kayma olmaz); akış gerisi okuyucudan gelir."""
-        o = okuyucu.Okuyucu(self.kaynak, f"faceid_{self.kid}_{os.getpid()}_{int(time.time())}")
+        self._yeniden = False
+        self.durum.pop("kaynak", None)
+        o = okuyucu.Okuyucu(self.luxriot, f"faceid_{self.kid}_{os.getpid()}_{int(time.time())}", self.kid)
+        o.sifre_red = self._sifre_red
         try:
             o.baslat()
-            self.durum["baglanti"] = "bağlı"
+            self.durum["baglanti"] = "bağlanıyor"
             sira, son_kare_an, okunan0, t_okunan = 0, time.time(), 0, time.time()
-            while self._calis and self.acik and self.mesaide():
+            while self._calis and self.acik and self.mesaide() and not self._yeniden:
                 for m in o.mesajlar():
                     if m.get("tur") == "gunluk":
                         self._gunluk(m.get("metin", ""))
+                    elif m.get("tur") == "kaynak":
+                        self.durum["kaynak"] = m.get("ad")          # şu an görüntü nereden geliyor (hibritte değişir)
+                    elif m.get("tur") == "sifre":
+                        self._sifre_red = o.sifre_red = True
                     elif m.get("tur") == "kopma":
                         self._istat["kopma"] += 1
                         self.durum["baglanti"] = "yeniden bağlanıyor"
+                if self._sifre_red and self.kaynak == "rtsp":
+                    break                                    # yedek yok, şifre yanlış: _oku bekletir
                 k = o.kare(sira)
                 if k is None:
                     if time.time() - son_kare_an > AKIS_DONMA_SN + 15 or not o.calisiyor():
@@ -518,9 +626,22 @@ class Canli:
                 self._uyan.wait(20)
                 self._uyan.clear()
                 continue
+            if self.kaynak == "yok":                 # yeni kurulum: ana kamera henüz bağlanmadı
+                if self.durum["baglanti"] != KAMERA_YOK:
+                    self.durum.update(baglanti=KAMERA_YOK, fps=0.0, kisi=0, mod="kapalı")
+                    self._mesai_disi_goruntu([("Kamera baglanmadi", 1.0), ("Cihazlar > Baglanti ayarlari", 0.7)])
+                self._uyan.wait(20)
+                self._uyan.clear()
+                continue
+            if self._sifre_red and self.kaynak == "rtsp":
+                if self.durum["baglanti"] != SIFRE_RED:
+                    self.durum.update(baglanti=SIFRE_RED, fps=0.0, kisi=0, mod="kapalı")
+                    self._mesai_disi_goruntu([("Kamera sifresi kabul edilmedi", 1.0), ("Cihazlar sayfasinda Baglanti'dan duzeltin", 0.7)])
+                self._uyan.wait(20)
+                self._uyan.clear()
+                continue
             self._oku_islem()
 
-    # ------------------------------------------------------------ işleme
     def _modeller(self):
         self.kisi_net = motor.Model(YOLOX)
         self.yuz_det = cv2.FaceDetectorYN.create(YUNET, "", (320, 320), YUZ_ESIK)
@@ -541,15 +662,16 @@ class Canli:
 
     @property
     def _ilgi(self):
-        return ILGI_BOLGE if self.ana else None
+        return ILGI_BOLGE if self.ana else None        # her karede okunur (ayar_yenile)
 
     def _kisiler(self, img):
         """Kişi kutuları (KISI_ESIK üstü). KISI_DUSUK..KISI_ESIK arası kutular self._dusuk'a (sadece süren izi taşır).
         İlgi bölgesi varsa YOLOX yalnız o bölgeye bakar (boş duvar atlanır, kişiler YOLOX girişinde daha büyük)."""
         H, W = img.shape[:2]
         ox, oy = 0, 0
-        if self._ilgi:
-            x0, y0, x1, y1 = self._ilgi
+        ilgi = self._ilgi                    # bir kez al: ayar kare ortasında değişebilir
+        if ilgi:
+            x0, y0, x1, y1 = ilgi
             ox, oy = min(x0, W - 1), min(y0, H - 1)
             img = img[oy:min(y1, H), ox:min(x1, W)]
         h, w = img.shape[:2]
@@ -707,7 +829,7 @@ class Canli:
         if onb is None:
             return None
         etiket = birlestir.oku(birlestir.ETIKETLER, {})
-        kisiler = {k["isim"] for k in birlestir.oku(birlestir.KISILER, {"kisiler": []})["kisiler"]}
+        kisiler = sablon.kayitli_kisiler()     # okunamazsa hata: eski galeriyle devam, havuza dokunulmaz
         try:                                   # kişi başına çapa + güncel örnek havuzu (sablon.py)
             with self.kilit:
                 olaylar = [dict(o) for o in self.olaylar]
@@ -826,10 +948,12 @@ class Canli:
                 iz["hiz"] = (0.5 * ox + 0.5 * vx, 0.5 * oy + 0.5 * vy)
             iz["kutu"], iz["son_t"] = k, t
             iz["ayak"] = ((k[0] + k[2]) / 2, k[3])
-            kamera_tarafi = _taraf(iz["ayak"], *self.cizgi) * _taraf(self._kamera_noktasi(), *self.cizgi) > 0
-            if not kamera_tarafi:
+            yan = _taraf(iz["ayak"], *self.cizgi) * _taraf(self._kamera_noktasi(), *self.cizgi)     # 0: tam çizginin üstünde
+            icerde = self._cizgiden_uzak(iz["ayak"]) / max(k[3] - k[1], 1) if yan > 0 else 0.0       # çizginin ne kadar içinde (boyuna oran)
+            iz.setdefault("gelen", icerde < CIKAN_BAS_PAY)      # ilk kez belirgin biçimde içeride görüldü: çıkan kişi
+            if yan < 0:
                 iz["son_uzak"] = iz["ayak"]
-            elif iz["olay"] is None and iz.get("son_uzak") and _kesisir(iz["son_uzak"], iz["ayak"], *self._genis_cizgi()):
+            elif yan > 0 and iz["olay"] is None and iz.get("son_uzak") and (iz["gelen"] or icerde >= CIKAN_DONUS_PAY) and _kesisir(iz["son_uzak"], iz["ayak"], *self._genis_cizgi()):
                 # sadece kameraya doğru gelenler (uzak taraftan kamera tarafına geçti); uzaklaşanlar hiç kaydedilmez
                 iz["olay"] = {"t": t, "yon": "geliyor"}
                 self._istat["olay"] += 1
@@ -854,6 +978,9 @@ class Canli:
         Asıl kilitler yine kapi.otomatik_ac'ta (kayıt her tetikte yeniden okunur)."""
         if bagli_kapi is not ...:
             self.bagli_kapi = bagli_kapi
+        if self.calisma != "kapi":               # yalnız görüntü / yalnız tanıma: bu kamera kapı açmaz
+            self.otomatik_kapi = None
+            return
         if self.ana:
             self.otomatik_kapi = cihazlar.ANA_KAPI
             return
@@ -924,9 +1051,16 @@ class Canli:
             self._gunluk(f"gölge kural hatası: {h!r}")
 
     def _kamera_noktasi(self):
-        """Görüntüde kameranın bulunduğu kenarın ortası: çizginin bu tarafına geçen kişi "geliyor" sayılır."""
+        """Çizginin bu noktanın olduğu tarafına geçen kişi "geliyor" sayılır. Çizerken yön gösterildiyse o nokta,
+        yoksa (eski kayıt) kameranın bulunduğu kenarın ortası."""
+        if self.yon:
+            return tuple(self.yon)
         fx, fy = TARAF_NOKTA[self.taraf]
         return (fx * self.boyut[0], fy * self.boyut[1])
+
+    def _cizgiden_uzak(self, p):
+        a, b = self.cizgi
+        return abs(_taraf(p, a, b)) / max(float(np.hypot(b[0] - a[0], b[1] - a[1])), 1.0)
 
     def _genis_cizgi(self):
         (ax, ay), (bx, by) = self.cizgi
@@ -1042,7 +1176,10 @@ class Canli:
         kayitsiz_sinir = simdi - KAYITSIZ_SAAT * 3600
         imza_sinir = simdi - max(KAYITSIZ_SAAT, 48) * 3600
         try:
-            korunan = sablon.korunan()            # şablon havuzundaki yüz imzaları 30 günden sonra da saklanır
+            with self.kilit:
+                olaylar = [dict(o) for o in self.olaylar]
+            korunan = sablon.korunan(olaylar)     # kayıtlı kişilerin yüz imzaları kendiliğinden asla silinmez
+            sablon.sakli_oku()                    # okunamıyorsa aşağıda silme yapılmasın
         except Exception:                          # noqa: BLE001  havuz okunamazsa hiçbir imzayı silme
             korunan = None
         sv = sf = 0
@@ -1095,7 +1232,7 @@ class Canli:
             if sv or sf or sk:
                 _yaz(OLAYLAR, self.olaylar)
             if korunan is not None:
-                bilinen = {o["id"] for o in self.olaylar} | set(sablon.sakli_oku())
+                bilinen = {o["id"] for o in self.olaylar} | set(sakli)
                 resimler = {Path(o["resim"]).name for o in self.olaylar if o.get("resim")}
         rapor = [f"{sk} giriş kaydı"] if sk else []
         try:
@@ -1196,15 +1333,20 @@ class Canli:
             self._son_hareket = t
         return var
 
+    _son_kisi = _son_tespit = 0.0
+
     def kare_isle(self, img, t):
         """Tek kare: kişi bul, takip et, çizgi geçişini yakala, yüz imzası topla, tanı, görüntüyü işaretle.
         Boşta (hareket yok, takip edilen kimse yok): kişi tespiti atlanır, görüntü yarım saniyede bir yenilenir."""
+        if self.calisma == "izle":
+            return self._yalniz_goruntu(img, t)
         self._galeri_tazele()
         if self._bekleyen:
             self._imza_topla()                       # önceki karelerde başlatılan imzalar
         aktif = any(t - iz["son_t"] <= IZ_KOPMA_SN for iz in self.izler)
         if not self._hareket_var(img, t) and not aktif and t - self._son_hareket > 2.0:
             self.durum["mod"] = "boşta"
+            self._son_kisi = t                       # boştan uyanınca önce tam hızda aranır
             if self.izler:
                 self._takip(t, [])               # bitmiş izlerin olaylarını kapat
             if t - self._son_bos < BOS_ARALIK_SN:
@@ -1217,7 +1359,17 @@ class Canli:
                 self.tampon.popleft()
             return kisiler
         self.durum["mod"] = "izliyor"
+        if not aktif and t - self._son_kisi > SEYREK_SONRA_SN and 0 <= t - self._son_tespit < SEYREK_ARALIK_SN:
+            if self.izler:
+                self._takip(t, [])
+            self.tampon.append((t, self._ciz(img, [], []), {}))
+            while self.tampon and t - self.tampon[0][0] > TAMPON_SN:
+                self.tampon.popleft()
+            return []
         kisiler = self._kisiler(img)
+        self._son_tespit = t
+        if kisiler:
+            self._son_kisi = t
         izler = self._takip(t, kisiler)
         adaylar = []                                    # bu karede imzası çıkarılabilecek yüzler
         bos_isci = IMZA_ISCI - len(self._bekleyen)
@@ -1225,7 +1377,7 @@ class Canli:
         for iz, k in zip(izler, kisiler):
             if bos_isci <= 0 or id(iz) in suren:
                 continue
-            if iz["olay"] and iz["olay"].get("kapandi"):
+            if not (iz["gelen"] or iz.get("son_uzak")) or iz["olay"] and iz["olay"].get("kapandi"):      # çıkan kişi taranmaz
                 continue
             if (k[3] - k[1]) < 90:                   # çok uzaktaki kişide yüz zaten küçük
                 continue
@@ -1253,23 +1405,52 @@ class Canli:
             self.tampon.popleft()
         return kisiler
 
+    def _yalniz_goruntu(self, img, t):
+        """Çalışma "izle": kişi aranmaz, yüz işlenmez, geçiş kaydedilmez; görüntü (en çok 15 kare/sn) aynen aktarılır.
+        Hareket yoksa tanıma yapan kameralar gibi boşta: görüntü yarım saniyede bir yenilenir."""
+        bosta = not self._hareket_var(img, t) and t - self._son_hareket > 2.0
+        self.durum["mod"] = "boşta" if bosta else "yalnız görüntü"
+        if self.izler:                               # ayar değişmeden önce başlamış geçişler kaydedilip kapanır
+            self._takip(t + 100, [])
+            self.izler = []
+        self._bekleyen = []
+        self.tampon.clear()
+        if t - self._son_bos < (BOS_ARALIK_SN if bosta else 1 / 15):
+            return []
+        self._son_bos = t
+        ok, jpg = cv2.imencode(".jpg", cv2.resize(img, None, fx=GOSTER_GEN / img.shape[1], fy=GOSTER_GEN / img.shape[1],
+                                                  interpolation=cv2.INTER_AREA), [cv2.IMWRITE_JPEG_QUALITY, 80])
+        if ok:
+            with self.goruntu_kosul:
+                self.goruntu, self.goruntu_no = jpg.tobytes(), self.goruntu_no + 1
+                self.goruntu_kosul.notify_all()
+        return []
+
     def _ciz(self, img, izler, kisiler):
         o = GOSTER_GEN / img.shape[1]
         g = cv2.resize(img, None, fx=o, fy=o, interpolation=cv2.INTER_AREA)
         ham = cv2.imencode(".jpg", g, [cv2.IMWRITE_JPEG_QUALITY, 82])[1].tobytes()   # geçiş kaydı için işaretsiz kare
         (ax, ay), (bx, by) = self.cizgi
         cv2.line(g, (int(ax * o), int(ay * o)), (int(bx * o), int(by * o)), (60, 60, 255), 3, cv2.LINE_AA)
+        boy = ((bx - ax) ** 2 + (by - ay) ** 2) ** 0.5
+        if boy:                                      # giriş yönü: çizginin ortasından küçük ok
+            s = 1 if _taraf(self._kamera_noktasi(), *self.cizgi) > 0 else -1
+            mx, my = (ax + bx) / 2 * o, (ay + by) / 2 * o
+            cv2.arrowedLine(g, (int(mx), int(my)), (int(mx - s * (by - ay) / boy * 40), int(my + s * (bx - ax) / boy * 40)),
+                            (60, 60, 255), 3, cv2.LINE_AA, tipLength=0.35)
         for iz, k in zip(izler, kisiler):
             x0, y0, x1, y1 = [int(v * o) for v in k]
-            if iz["isim"] and guven(iz["skor"]) >= kapi.MIN_GUVEN:
-                renk, yazi = (142, 207, 62), f"{iz['isim']} ({seviye(iz['skor'])})"
+            oran = guven(iz["skor"]) if iz["isim"] else 0
+            if oran >= ETIKET_MIN_GUVEN:                 # isim yalnız ihtimal yüksekse; yeşil: kesin, sarı: olası
+                sev = seviye_gecis(iz["isim"], iz["skor"], iz.get("ikinci_skor"), len(iz["imzalar"]), (iz["olay"] or {}).get("golge"))
+                renk, yazi = (142, 207, 62) if oran >= kapi.MIN_GUVEN else (76, 201, 242), f"{iz['isim']} %{oran} ({ {'guclu': 'güçlü', 'iyi': 'iyi', 'zayif': 'zayıf'}.get(sev, 'belirsiz')})"
                 td = ((iz["olay"] or {}).get("tetik") or {}).get("durum")
                 if td in ("gonderildi", "deneme"):
                     yazi += "  KAPI ACILDI" if td == "gonderildi" else "  KAPI (deneme)"
             elif iz["imzalar"]:
-                renk, yazi = (76, 201, 242), f"taninmadi (en yakin {iz.get('en_yakin') or '?'}: {seviye(iz['skor'])})"
+                renk, yazi = (76, 201, 242), "tanınmadı"
             else:
-                renk, yazi = (180, 180, 180), "yuz yok"
+                renk, yazi = (180, 180, 180), "yüz yok"
             cv2.rectangle(g, (x0, y0), (x1, y1), renk, 2)
             (tw, th), _ = cv2.getTextSize(yazi, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 1)
             cv2.rectangle(g, (x0, max(0, y0 - th - 8)), (x0 + tw + 8, y0), renk, -1)

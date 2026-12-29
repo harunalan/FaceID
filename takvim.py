@@ -60,6 +60,32 @@ def hafta_dogrula(h):
     return sonuc
 
 
+def tarih_dogrula(t):
+    """Geçerlilik tarihleri {"bas": "2027-01-15" | None, "bit": ... | None}; iki gün de dahil. İkisi de boşsa None (süresiz)."""
+    if t is None:
+        return None
+    if not isinstance(t, dict):
+        raise ValueError("Tarih geçersiz.")
+    sonuc = {}
+    for a in ("bas", "bit"):
+        v = t.get(a) or None
+        if v is not None:
+            try:
+                if not isinstance(v, str) or datetime.strptime(v, "%Y-%m-%d").strftime("%Y-%m-%d") != v:
+                    raise ValueError
+            except ValueError:
+                raise ValueError("Tarih geçersiz.") from None
+        sonuc[a] = v
+    if sonuc["bas"] and sonuc["bit"] and sonuc["bas"] > sonuc["bit"]:
+        raise ValueError("Başlangıç tarihi bitiş tarihinden sonra olamaz.")
+    return sonuc if sonuc["bas"] or sonuc["bit"] else None
+
+
+def tarih_uygun(t, simdi):
+    gun = simdi.strftime("%Y-%m-%d")
+    return not t or ((not t["bas"] or t["bas"] <= gun) and (not t["bit"] or gun <= t["bit"]))
+
+
 def oku(degistirilecek=False):
     global _onbellek, _sorun, _sorun_t
     with _kilit:

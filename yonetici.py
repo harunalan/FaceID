@@ -1,11 +1,13 @@
 """Yönetici hesapları: komut satırı (sunucunun kendisinde, FaceID klasöründe çalıştırılır).
 Arayüze kimse giremiyorsa (tek yönetici şifresini unuttu, hesap kilitlendi) kurtarma yolu budur. Şifreler ekrana yazılmaz.
 
-    python yonetici.py liste
-    python yonetici.py ekle <ad>          -> yeni yönetici (şifre sorulur)
-    python yonetici.py sifre <ad>         -> şifreyi sıfırla + kilidi aç + açık oturumlarını kapat
-    python yonetici.py kilit-ac <ad>      -> hatalı denemelerden kilitlenmiş hesabı aç
-    python yonetici.py sil <ad>           -> yöneticiyi sil (son yönetici silinemez)
+Standart kullanıcılar arayüzdeki Kullanıcılar sayfasından eklenir ve atanır; buradan eklenen hesap yöneticidir.
+
+    py yonetici.py liste
+    py yonetici.py ekle <ad>          -> yeni yönetici (şifre sorulur)
+    py yonetici.py sifre <ad>         -> şifreyi sıfırla + kilidi aç + açık oturumlarını kapat
+    py yonetici.py kilit-ac <ad>      -> hatalı denemelerden kilitlenmiş hesabı aç
+    py yonetici.py sil <ad>           -> yöneticiyi sil (son yönetici silinemez)
 
 Çalışan sunucu değişikliği hemen görür (yeniden başlatmak gerekmez). Her işlem güvenlik kaydına yazılır.
 """
@@ -45,7 +47,7 @@ def main(a):
             if not L:
                 print("Yönetici yok. Arayüzü bu bilgisayardan açıp ilk yöneticiyi oluşturun ya da: python yonetici.py ekle <ad>")
             for y in L:
-                print(f"{y['ad']:<24} son giriş: {y['son_giris'] or '-':<20} {'KİLİTLİ' if y['kilitli'] else ''}")
+                print(f"{y['ad']:<24} {y['rol']:<10} son giriş: {y['son_giris'] or '-':<20} {'KİLİTLİ' if y['kilitli'] else ''}")
         elif islem == "ekle":
             ad = guvenlik.ad_dogrula(a[1])
             ilk = not guvenlik.liste()       # ilk hesabı kuran kişi kendi şifresini yazar: ilk girişte yeniden değiştirtme

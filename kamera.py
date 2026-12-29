@@ -1,6 +1,7 @@
-"""Kamera kaynağı: RTSP/HTTP yayını, USB kamera, video dosyası ya da Luxriot EVO kaydedici.
+"""Ana kameranın .env KAMERA_KAYNAK ile verilen kaynağı: USB kamera, MJPEG/RTSP adresi ya da deneme videosu.
 
-Kaynak yazımı (.env KAMERA_KAYNAK ve arayüzdeki Cihazlar > Kamera ekle):
+IP kameralar ve Luxriot genelde arayüzden bağlanır (Cihazlar; rtsp.py, arsiv.py). Burası onların dışında kalanlar içindir.
+Kaynak yazımı:
     rtsp://kullanici:sifre@192.168.1.20:554/stream1     IP kamera / kayıt cihazı (NVR)
     http://192.168.1.30:8081/video                       MJPEG yayını
     usb:0                                                bilgisayara takılı kamera (ilk kamera 0)
@@ -33,20 +34,11 @@ def tur(kaynak):
     raise ValueError("Kamera kaynağı geçersiz. Örnekler: rtsp://kullanici:sifre@192.168.1.20:554/stream1, usb:0, luxriot:12")
 
 
-def dogrula(kaynak):
-    """Arayüzden gelen kaynak. Video dosyası yalnız .env'den verilebilir (sunucudaki dosyalar arayüzden açılmasın)."""
-    k = str(kaynak or "").strip()
-    if tur(k) == "dosya":
-        raise ValueError("Video dosyası yalnız .env KAMERA_KAYNAK ile verilebilir.")
-    return k
-
-
 def ana():
     k = ayarlar.al("KAMERA_KAYNAK").strip()
-    if not k:
-        raise ValueError(".env: KAMERA_KAYNAK boş (örnek: rtsp://kullanici:sifre@192.168.1.20:554/stream1 ya da usb:0)")
-    tur(k)
-    return k
+    if k:
+        tur(k)
+    return k                                       # boş: kamera arayüzden bağlanır
 
 
 def luxriot_no(kaynak):
@@ -75,7 +67,7 @@ def ac(kaynak, acma_sn=15, okuma_sn=5):
     if t == "luxriot":
         import uuid
         from arsiv import Arsiv
-        a, jeton = Arsiv(), str(uuid.uuid4())
+        a, jeton = Arsiv(kamera=luxriot_no(kaynak)), str(uuid.uuid4())
         a._acici().open(f"{a.url}/live/{luxriot_no(kaynak)}/addStreamToken?stream=mainStream&token={jeton}", timeout=acma_sn).read()
         cap = cv2.VideoCapture(f"{a.url}/retrieveLiveStreamByToken?token={jeton}", cv2.CAP_FFMPEG, sureler)
     elif t == "usb":

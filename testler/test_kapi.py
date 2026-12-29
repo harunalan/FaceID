@@ -39,6 +39,8 @@ threading.Thread(target=sunucu.serve_forever, daemon=True).start()
 ADRES = f"127.0.0.1:{sunucu.server_port}"
 
 import ayarlar  # noqa: E402
+import kamera_sifre  # noqa: E402
+ayarlar.ENV, kamera_sifre.DOSYA = T / ".env", T / "guvenlik" / "kamera_sifre.json"      # gerçek kayda dokunma
 ayarlar._onbellek = dict(ayarlar.VARSAYILAN, KAMERA_KAYNAK="rtsp://ad:gizli@192.0.2.1/yayin", KAPI_SISTEMI="http",
                          KAPI_HTTP_URL=f"http://ad:gizli@{ADRES}/ac?turn=on")
 import cihazlar  # noqa: E402
@@ -124,13 +126,24 @@ bak("deneme modunda istek gitmez", tetik("A") == "deneme" and not ISTEK)
 
 temiz()
 k = cihazlar.kapi_ekle({"ad": "Depo", "url": f"http://{ADRES}/depo"})
-kam = cihazlar.kamera_ekle({"ad": "Arka", "kaynak": "rtsp://ad:gizli@192.0.2.2/yayin", "kapi": k["id"]})
+RTSP = {"ip": "192.0.2.2", "port": 554, "kullanici": "ad", "sifre": "gizli", "yol": "/yayin"}
+kam = cihazlar.kamera_ekle({"ad": "Arka", "kaynak": "rtsp", "rtsp": RTSP, "kapi": k["id"]})
 bak("ek kapı elle açılır", kapi.elle_ac(k["id"], True)["durum"] == "gonderildi" and ISTEK[-1][1] == "/depo")
 bak("'sadece elle' kapı otomatik açılmaz", kapi.otomatik_ac(k["id"], kam["id"], "A", .6, guven=99)["durum"] == "reddedildi")
-bak("aynı kamera ikinci kez eklenmez", hata_verir(cihazlar.kamera_ekle, {"ad": "X", "kaynak": "rtsp://ad:gizli@192.0.2.2/yayin"}))
+bak("aynı kamera ikinci kez eklenmez", hata_verir(cihazlar.kamera_ekle, {"ad": "X", "kaynak": "rtsp", "rtsp": RTSP}))
 bak("arayüze giden listede şifre yok", "gizli" not in json.dumps(cihazlar.ozet()) and "turn=on" not in json.dumps(cihazlar.ozet()))
+bak("kayıt dosyasında adres ve şifre açık yazmaz", not any(x in (T / "data/cihazlar.json").read_text(encoding="utf-8") for x in ("gizli", "192.0.2.2", ADRES)))
+cihazlar.kapi_guncelle({"id": k["id"], "mod": "otomatik"})
+kapi._ek_sira.clear()
+yaz("data/yetki.json", {"kapilar": {k["id"]: {"herkes": False, "istisna": ["A"]}}})
+n = len(ISTEK)
+bak("otomatik ek kapı yetkisize açılmaz", kapi.otomatik_ac(k["id"], kam["id"], "B", .6, guven=99)["durum"] == "yetkisiz" and len(ISTEK) == n)
+bak("otomatik ek kapı yetkiliye açılır", kapi.otomatik_ac(k["id"], kam["id"], "A", .6, guven=99)["durum"] == "gonderildi" and ISTEK[-1][1] == "/depo")
+bak("ana kapı bağlı değilken istek gitmez", (setattr(kapi, "HAZIR", False), kapi._sira.__init__(), yaz("data/yetki.json", {"kapilar": {"ana_kapi": {"herkes": True, "istisna": []}}}),
+    n := len(ISTEK), tetik("A") == "kapali" and len(ISTEK) == n)[-1])
+kapi.HAZIR = True
 bak("geçersiz kamera ve kapı adresleri reddedilir",
-    all(hata_verir(kamera.dogrula, x) for x in ("", "7777", "file:///c:/x", "dosya:C:/x.mp4", "usb:x", "rtsp://", "rtsp://a b/c"))
+    all(hata_verir(kamera.tur, x) for x in ("", "7777", "file:///c:/x", "usb:x", "rtsp://", "rtsp://a b/c"))
     and all(hata_verir(kapi_http.dogrula, x) for x in ("", "ftp://x/y", "file:///x", "http://", "http://a:99999/x")))
 bak("geçerli kamera adresleri", [kamera.tur(x) for x in ("rtsp://a:b@h:554/s?x=1", "usb:0", "luxriot:12", "http://h/v")] == ["ag", "usb", "luxriot", "ag"])
 

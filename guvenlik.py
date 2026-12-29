@@ -2,6 +2,9 @@
 
 - Yöneticiler: guvenlik/yoneticiler.json (data/ DIŞINDA: web sunucusu bu klasörü hiçbir zaman sunmaz, pakete de girmez).
   Şifreler düz metin tutulmaz: scrypt (n=2^15, r=8, p=1) + kişiye özel 16 baytlık rastgele tuz.
+- Roller: "yonetici" her şeyi görür ve değiştirir. "standart" yalnız kendisine atanan kameraları izler ve atanan
+  kapıları elle açar. Rol ve atamalar aynı dosyadadır, her istekte yeniden okunur (değişiklik anında geçerli). Rol alanı olmayan
+  eski hesap yöneticidir; tanınmayan rol değeri hiçbir yetki vermez. Neye izin verildiği galeri.py'dedir (varsayılan: ret).
 - Oturum: 256 bitlik rastgele belirteç, tarayıcıda yalnızca HttpOnly + SameSite=Strict çerezde; sunucuda sadece SHA-256
   özeti tutulur (bellekte). Mutlak süre FACEID_OTURUM_SAAT, hareketsizlik FACEID_BOSTA_DAKIKA. Oturum açıldığı IP'ye
   bağlıdır. Şifre değişince / yönetici silinince o kişinin diğer oturumları kapanır (yonetici.py ile yapılsa da).
@@ -37,7 +40,8 @@ if not (1 <= OTURUM_SAAT <= 24 and 5 <= BOSTA_DAKIKA <= 24 * 60):
 KILIT_HATA, KILIT_DAKIKA = 5, 15
 IP_HATA, IP_PENCERE = 20, 15 * 60
 MIN_SIFRE, MAX_SIFRE = 10, 128
-MAX_YONETICI, MAX_OTURUM_KISI = 20, 10
+MAX_YONETICI, MAX_OTURUM_KISI = 200, 10      # hesap sayısı (yönetici + standart)
+ROLLER = ("yonetici", "standart")
 AD_DESEN = re.compile(r"[0-9A-Za-zçğıöşüÇĞİÖŞÜ._-]{3,32}")
 _SCRYPT = {"n": 2 ** 15, "r": 8, "p": 1}
 YAYGIN = {"123456789012", "1234567890123", "12345678901234", "123456789123", "qwertyuiopas", "qwerty123456",
@@ -47,8 +51,10 @@ YAYGIN = {"123456789012", "1234567890123", "12345678901234", "123456789123", "qw
           "welcome12345", "letmein12345", "changeme1234", "faceid1234567", "asdfghjklşi1"}
 
 _kilit = threading.RLock()
+_giris_kilit = threading.Lock()          # girişler sırayla denenir (yavaş şifre özeti _kilit'i tutmaz)
 _oturumlar = {}            # sha256(belirteç) -> {"ad","bas","son","ip","csrf","surum"}
 _ip_hata = {}              # ip -> [zaman, ...]
+_ip_yazildi = {}           # ip -> engelin kayda son yazıldığı an
 _bilinmeyen_hata = {}      # bilinmeyen kullanıcı adı -> {"hatali", "kilit_bitis"} (kullanıcı adı tahminine karşı)
 _onbellek = {"mtime": None, "veri": None}
 _sahte_ozet = None
@@ -126,6 +132,20 @@ def _bul(d, ad):
     return next((y for y in d["yoneticiler"] if y["ad"].casefold() == a), None)
 
 
+def rol(y):
+    """Rol alanı olmayan (eski) hesap yönetici; bilinmeyen değer en dar rol sayılır."""
+    return "yonetici" if y.get("rol", "yonetici") == "yonetici" else "standart"
+
+
+def _atama(y, tur):
+    v = y.get(tur)
+    return [x for x in v if isinstance(x, str)] if rol(y) == "standart" and isinstance(v, list) else []
+
+
+def _yonetici_sayisi(d):
+    return sum(rol(y) == "yonetici" for y in d["yoneticiler"])
+
+
 def _simdi():
     return datetime.now().isoformat(timespec="seconds")
 
@@ -142,8 +162,10 @@ def _degismeli(kim, ad):
     return str(kim).casefold() != str(ad).casefold()
 
 
-def yonetici_ekle(ad, sifre, kim, ip="-", gecici=False):
+def yonetici_ekle(ad, sifre, kim, ip="-", gecici=False, rolu="yonetici", kameralar=(), kapilar=()):
     """gecici=True: sadece sunucuda elle verilen başlangıç şifresi; şifre kuralına bakılmaz, ilk girişte değiştirmek zorunlu."""
+    if rolu not in ROLLER:
+        raise ValueError("Geçersiz rol.")
     with _kilit:
         ad = ad_dogrula(ad)
         hata = None if gecici else sifre_kurali(sifre, ad)
@@ -153,13 +175,48 @@ def yonetici_ekle(ad, sifre, kim, ip="-", gecici=False):
         if _bul(d, ad):
             raise ValueError("Bu kullanıcı adı zaten var.")
         if len(d["yoneticiler"]) >= MAX_YONETICI:
-            raise ValueError(f"En çok {MAX_YONETICI} yönetici olabilir.")
-        d["yoneticiler"].append({"ad": ad, "hash": ozet(sifre), "olusturma": _simdi(), "olusturan": kim,
+            raise ValueError(f"En çok {MAX_YONETICI} kullanıcı olabilir.")
+        d["yoneticiler"].append({"ad": ad, "rol": rolu, "kameralar": list(kameralar) if rolu == "standart" else [],
+                                 "kapilar": list(kapilar) if rolu == "standart" else [], "hash": ozet(sifre), "olusturma": _simdi(), "olusturan": kim,
                                  "sifre_tarihi": _simdi(), "surum": secrets.token_hex(8), "son_giris": None, "hatali": 0, "kilit_bitis": 0,
                                  "degismeli": gecici or _degismeli(kim, ad)})
         _yaz(d)
-        denetim("yonetici_eklendi", ad=kim, ip=ip, hedef=ad)
+        denetim("yonetici_eklendi", ad=kim, ip=ip, hedef=ad, islem=rolu)
         return ad
+
+
+def atama_ayarla(ad, rolu, kameralar, kapilar, kim, ip="-"):
+    """Rol ve atanan kamera / kapılar. Atama değişikliği açık oturumda da hemen geçerlidir; rol değişince oturumlar kapanır."""
+    if rolu not in ROLLER:
+        raise ValueError("Geçersiz rol.")
+    with _kilit:
+        d = _oku()
+        y = _bul(d, ad)
+        if not y:
+            raise ValueError("Kullanıcı bulunamadı.")
+        eski = rol(y)
+        if eski == "yonetici" and rolu != "yonetici" and _yonetici_sayisi(d) == 1:
+            raise ValueError("Son yönetici standart kullanıcı yapılamaz.")
+        st = rolu == "standart"
+        y.update(rol=rolu, kameralar=list(kameralar) if st else [], kapilar=list(kapilar) if st else [])
+        if eski != rolu:
+            y["surum"] = secrets.token_hex(8)
+        _yaz(d)
+        if eski != rolu:
+            kisi_oturumlarini_kapat(y["ad"])
+        denetim("atama_degisti", ad=kim, ip=ip, hedef=y["ad"],
+                islem=rolu + (f" · kamera {len(y['kameralar'])}, kapı {len(y['kapilar'])}" if st else ""))
+
+
+def atama_temizle(tur, kimlik):
+    """Silinen kamera / kapı atamalardan da çıkar: aynı kimlikle sonradan eklenen cihaz kimseye kendiliğinden açılmasın."""
+    with _kilit:
+        d = _oku()
+        degisen = [y for y in d["yoneticiler"] if kimlik in (y.get(tur) or [])]
+        for y in degisen:
+            y[tur] = [x for x in y[tur] if x != kimlik]
+        if degisen:
+            _yaz(d)
 
 
 def yonetici_sil(ad, kim, ip="-"):
@@ -167,8 +224,8 @@ def yonetici_sil(ad, kim, ip="-"):
         d = _oku()
         y = _bul(d, ad)
         if not y:
-            raise ValueError("Yönetici bulunamadı.")
-        if len(d["yoneticiler"]) == 1:
+            raise ValueError("Kullanıcı bulunamadı.")
+        if rol(y) == "yonetici" and _yonetici_sayisi(d) == 1:
             raise ValueError("Son yönetici silinemez (önce başka bir yönetici ekleyin).")
         d["yoneticiler"].remove(y)
         _yaz(d)
@@ -183,7 +240,7 @@ def sifre_belirle(ad, yeni, kim, ip="-", haric=None):
         d = _oku()
         y = _bul(d, ad)
         if not y:
-            raise ValueError("Yönetici bulunamadı.")
+            raise ValueError("Kullanıcı bulunamadı.")
         hata = sifre_kurali(yeni, y["ad"])
         if hata:
             raise ValueError(hata)
@@ -203,7 +260,7 @@ def kilit_ac(ad, kim, ip="-"):
         d = _oku()
         y = _bul(d, ad)
         if not y:
-            raise ValueError("Yönetici bulunamadı.")
+            raise ValueError("Kullanıcı bulunamadı.")
         y.update(hatali=0, kilit_bitis=0)
         _yaz(d)
         denetim("kilit_acildi", ad=kim, ip=ip, hedef=y["ad"])
@@ -231,7 +288,7 @@ def liste():
                 del _oturumlar[k]
                 continue
             acik[o["ad"].casefold()] = acik.get(o["ad"].casefold(), 0) + 1
-    return [{"ad": y["ad"], "olusturma": y["olusturma"], "olusturan": y.get("olusturan"), "son_giris": y.get("son_giris"),
+    return [{"ad": y["ad"], "rol": rol(y), "kameralar": _atama(y, "kameralar"), "kapilar": _atama(y, "kapilar"), "olusturma": y["olusturma"], "olusturan": y.get("olusturan"), "son_giris": y.get("son_giris"),
              "sifre_tarihi": y.get("sifre_tarihi"), "kilitli": y.get("kilit_bitis", 0) > simdi, "degismeli": bool(y.get("degismeli")),
              "oturum": acik.get(y["ad"].casefold(), 0)} for y in d["yoneticiler"]]
 
@@ -244,48 +301,58 @@ def _ip_engelli(ip, simdi):
 
 
 def giris(ad, sifre, ip):
-    """Döner: (belirteç, csrf, ad) ya da ValueError (kullanıcıya gösterilecek, kullanıcı adının varlığını belli etmez)."""
+    """Döner: (belirteç, csrf, ad) ya da ValueError (kullanıcıya gösterilecek, kullanıcı adının varlığını belli etmez).
+    Şifre özeti bilerek yavaştır; oturum kilidi dışında hesaplanır ki art arda giriş denemeleri açık oturumları bekletmesin."""
     ad = ad if isinstance(ad, str) else ""
     sifre = sifre if isinstance(sifre, str) else ""
-    genel = "Kullanıcı adı veya şifre hatalı."
-    simdi = time.time()
-    with _kilit:
-        if _ip_engelli(ip, simdi):
-            _sahte_kontrol(sifre)
-            denetim("giris_engellendi_ip", ad=ad[:40], ip=ip)
+    with _giris_kilit:
+        simdi = time.time()
+        if len(_ip_hata) > 5000:                  # çok sayıda adresten denemeyle belleği şişirmeye karşı
+            for i in [i for i, L in _ip_hata.items() if not L or simdi - L[-1] > IP_PENCERE]:
+                del _ip_hata[i]
+        if _ip_engelli(ip, simdi):                # engelli adres için şifre hesaplanmaz, kayda dakikada bir yazılır
+            if simdi - _ip_yazildi.get(ip, 0) > 60:
+                if len(_ip_yazildi) > 5000:
+                    _ip_yazildi.clear()
+                _ip_yazildi[ip] = simdi
+                denetim("giris_engellendi_ip", ad=ad[:40], ip=ip)
             raise ValueError(f"Bu bilgisayardan çok fazla hatalı deneme yapıldı. {IP_PENCERE // 60} dakika sonra tekrar deneyin.")
-        d = _oku()
-        y = _bul(d, ad) if len(sifre) <= MAX_SIFRE else None
-        if len(_bilinmeyen_hata) > 5000:          # rastgele adlarla belleği şişirmeye karşı
-            _bilinmeyen_hata.clear()
-        sayac = y if y is not None else _bilinmeyen_hata.setdefault(ad.casefold()[:40], {"hatali": 0, "kilit_bitis": 0})
-        if sayac.get("kilit_bitis", 0) > simdi:
-            _sahte_kontrol(sifre)
-            denetim("giris_kilitli", ad=ad[:40], ip=ip)
-            kalan = int((sayac["kilit_bitis"] - simdi) // 60) + 1
-            raise ValueError(f"Çok fazla hatalı deneme: bu hesap {kalan} dakika kilitli. Gerekirse başka bir yönetici kilidi açabilir.")
-        if y:
-            dogru = _ozet_dogru(y["hash"], sifre)
+        ilk = _bul(_oku(), ad) if len(sifre) <= MAX_SIFRE else None
+        if ilk and ilk.get("kilit_bitis", 0) <= simdi:
+            dogru = _ozet_dogru(ilk["hash"], sifre)
         else:
             _sahte_kontrol(sifre)
             dogru = False
-        if not dogru:
-            _ip_hata.setdefault(ip, []).append(simdi)
-            sayac["hatali"] = sayac.get("hatali", 0) + 1
-            kilitlendi = sayac["hatali"] >= KILIT_HATA
-            if kilitlendi:
-                sayac.update(hatali=0, kilit_bitis=simdi + KILIT_DAKIKA * 60)
-            if y is not None:
-                _yaz(d)
-            denetim("giris_hatali", ad=ad[:40], ip=ip, kilitlendi=kilitlendi or None)
-            if kilitlendi:
-                raise ValueError(f"Çok fazla hatalı deneme: hesap {KILIT_DAKIKA} dakika kilitlendi.")
-            raise ValueError(genel)
-        y.update(hatali=0, kilit_bitis=0, son_giris=_simdi())
-        _yaz(d)
-        belirtec, csrf = oturum_ac(y, ip)
-        denetim("giris", ad=y["ad"], ip=ip)
-        return belirtec, csrf, y["ad"]
+        with _kilit:
+            d = _oku()
+            y = _bul(d, ad) if ilk else None
+            if y is None or y["hash"] != ilk["hash"]:      # hesap bu arada silindi / şifresi değişti
+                dogru = False
+            if len(_bilinmeyen_hata) > 5000:          # rastgele adlarla belleği şişirmeye karşı
+                _bilinmeyen_hata.clear()
+            sayac = y if y is not None else _bilinmeyen_hata.setdefault(ad.casefold()[:40], {"hatali": 0, "kilit_bitis": 0})
+            if sayac.get("kilit_bitis", 0) > simdi:
+                denetim("giris_kilitli", ad=ad[:40], ip=ip)
+                _ip_hata.setdefault(ip, []).append(simdi)
+                kalan = int((sayac["kilit_bitis"] - simdi) // 60) + 1
+                raise ValueError(f"Çok fazla hatalı deneme: bu hesap {kalan} dakika kilitli. Gerekirse bir yönetici kilidi açabilir.")
+            if not dogru:
+                _ip_hata.setdefault(ip, []).append(simdi)
+                sayac["hatali"] = sayac.get("hatali", 0) + 1
+                kilitlendi = sayac["hatali"] >= KILIT_HATA
+                if kilitlendi:
+                    sayac.update(hatali=0, kilit_bitis=simdi + KILIT_DAKIKA * 60)
+                if y is not None:
+                    _yaz(d)
+                denetim("giris_hatali", ad=ad[:40], ip=ip, kilitlendi=kilitlendi or None)
+                if kilitlendi:
+                    raise ValueError(f"Çok fazla hatalı deneme: hesap {KILIT_DAKIKA} dakika kilitlendi.")
+                raise ValueError("Kullanıcı adı veya şifre hatalı.")
+            y.update(hatali=0, kilit_bitis=0, son_giris=_simdi())
+            _yaz(d)
+            belirtec, csrf = oturum_ac(y, ip)
+            denetim("giris", ad=y["ad"], ip=ip)
+            return belirtec, csrf, y["ad"]
 
 
 def oturum_ac(y, ip):
@@ -318,7 +385,20 @@ def oturum(belirtec, ip):
             del _oturumlar[k]
             return None
         o["son"] = simdi
-        return dict(o, bitis=o["bas"] + OTURUM_SAAT * 3600, degismeli=bool(y.get("degismeli")))
+        return dict(o, bitis=o["bas"] + OTURUM_SAAT * 3600, degismeli=bool(y.get("degismeli")), rol=rol(y),
+                    kameralar=_atama(y, "kameralar"), kapilar=_atama(y, "kapilar"))
+
+
+def oturum_bak(belirtec, ip):
+    """Açık bir yayın sürerken denetim: oturum() gibi, ama son etkinlik zamanını YENİLEMEZ (açık unutulan yayın oturumu
+    ayakta tutmasın). Çıkış, süre sonu, silme ve atama değişikliğinde yayın birkaç saniyede kesilir."""
+    with _kilit:
+        k = hashlib.sha256((belirtec or "").encode()).hexdigest()
+        son = _oturumlar[k]["son"] if k in _oturumlar else None
+        o = oturum(belirtec, ip)
+        if o:
+            _oturumlar[k]["son"] = son
+        return o
 
 
 def oturum_kapat(belirtec):

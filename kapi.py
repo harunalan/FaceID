@@ -4,13 +4,14 @@ Kurallar:
   1. Ana kameranın tetiği SADECE ana kapıya (.env KAPI_*) gider; adres arayüzden ya da istekten alınmaz.
   2. Bir tetikten sonra BEKLEME_SN boyunca kapıya yeni tetik gönderilmez: başka bir yetkili kişi, elle açma ve
      başarısız denemeler dahil (yan yana gelen iki kişide kapı iki kez açılmasın).
-  3. Tetik, kişi çizgiyi kameraya doğru geçince ve kayıtlı bir kişi olarak tanınınca gönderilir.
-Ek kilitler: kişinin bu kapıya yetkisi olmalı (yetki.karar); sadece çalışma takviminde (takvim.py; elle açma
-takvimden bağımsız); mod "aktif" değilse kapıya hiçbir şey gönderilmez; yetki/takvim/ana anahtar dosyası okunamıyorsa
-ya da görüntü çok eskiyse (KAPI_ESKI_KARE_SN) otomatik açılmaz. Her karar data/kapi/tetik.jsonl'a yazılır.
+  3. Tetik, kişi çizgiyi giriş yönünde geçince ve kayıtlı bir kişi olarak tanınınca gönderilir.
+Ek kilitler: kişinin bu kapıya yetkisi olmalı (yetki.karar: o kapı için kişiye özel ayar, yoksa departmanı ve saati);
+sadece çalışma takviminde (takvim.py; elle açma takvimden bağımsız); mod "aktif" değilse kapıya hiçbir şey gönderilmez;
+yetki/takvim/ana anahtar dosyası okunamıyorsa ya da görüntü çok eskiyse (KAPI_ESKI_KARE_SN) otomatik açılmaz.
+Her karar data/kapi/tetik.jsonl'a yazılır.
 
-Mod (data/kapi/ayar.json -> "mod"): "kapali" | "deneme" (varsayılan, yalnız kayıt) | "aktif".
-"aktif" ancak .env KAPI_SISTEMI=http ise seçilebilir.
+Mod (data/kapi/ayar.json -> "mod"): "kapali" | "deneme" (varsayılan, yalnız kayıt) | "aktif". Mod bütün otomatik
+kapılarda geçerlidir. Ana kapı ayrıca .env KAPI_SISTEMI=http ister.
 """
 import json
 import threading
@@ -30,7 +31,7 @@ if SISTEM not in ("yok", "http"):
 if SISTEM == "http":                               # yazım hatası kapı başında değil, açılışta görülsün
     kapi_http.dogrula(ayarlar.al("KAPI_HTTP_URL", zorunlu=True), ayarlar.al("KAPI_HTTP_YONTEM"))
     kapi_http.basliklar(ayarlar.al("KAPI_HTTP_BASLIK"))
-HAZIR = SISTEM == "http"
+HAZIR = SISTEM == "http"                         # ana kapı bağlı mı
 BEKLEME_SN = ayarlar.ondalik("KAPI_BEKLEME_SN")    # tetikten sonra kapıya yeni tetik yok (.env)
 MIN_GUVEN = ayarlar.tamsayi("KAPI_MIN_GUVEN")      # otomatik açma için en az bu kadar % güven (.env)
 if not 1 <= BEKLEME_SN <= 600 or not 50 <= MIN_GUVEN <= 99:
@@ -75,9 +76,18 @@ def uyarilar():
     return [m + ". Kapı otomatik açılmıyor." for m in L]
 
 
+
+def acilabilir():
+    """Komut gönderilebilecek en az bir kapı var mı (ana kapı ya da Cihazlar'dan eklenen)?"""
+    if HAZIR:
+        return True
+    import cihazlar
+    return bool(cihazlar.oku()["kapilar"])
+
+
 def ayar():
     a, _ = ayarlar.json_oku(AYAR)
-    if a.get("mod") not in MODLAR or (a["mod"] == "aktif" and not HAZIR):
+    if a.get("mod") not in MODLAR or (a["mod"] == "aktif" and not acilabilir()):
         a["mod"] = "deneme"
     return a
 
@@ -125,8 +135,8 @@ def mod_ayarla(mod):
     """Arayüzdeki açma/kapama anahtarı. "aktif" sadece kapı donanımı ayarlıysa seçilebilir."""
     if mod not in MODLAR:
         raise ValueError("Geçersiz mod.")
-    if mod == "aktif" and not HAZIR:
-        raise ValueError("Kapı bağlı değil: önce .env dosyasında KAPI_SISTEMI=http ve KAPI_HTTP_URL ayarlayın.")
+    if mod == "aktif" and not acilabilir():
+        raise ValueError("Bağlı kapı yok: önce Cihazlar sayfasından kapı ekleyin ya da .env dosyasında ana kapıyı ayarlayın.")
     a = ayar()
     a.update(mod=mod, degisti=datetime.now().isoformat(timespec="seconds"))
     KLASOR.mkdir(parents=True, exist_ok=True)
@@ -185,31 +195,42 @@ class _Sira:
                 yanit = komut()["yanit"]
                 kayit.update(durum="gonderildi", neden="kapı yanıtı: " + yanit)
             except Exception as e:                       # noqa: BLE001
-                kayit.update(durum="hata", neden=f"{e.__class__.__name__}: {e}")
+                kayit.update(durum="hata", neden=str(e) if e.__class__.__name__ == "ZkHata" else f"{e.__class__.__name__}: {e}")
 
 
 _sira = _Sira()                  # ana kapı
 
 
-def tetikle(isim, skor, kapi=KAPI, olay_t=None, kaynak="otomatik", guven=None, kare_t=None):
+def _ana_kapi_acar():
+    import cihazlar
+    return cihazlar.ana_kamera()["calisma"] == "kapi"
+
+
+def tetikle(isim, skor, kapi=KAPI, olay_t=None, kaynak="otomatik", guven=None, kare_t=None, kullanici=None):
     """Kişi çizgiyi geçti ve tanındı (kaynak="otomatik") ya da arayüzden "Kapıyı aç"a basıldı (kaynak="elle"):
     kurallara uyuyorsa kapıyı aç. Elle açmada da tek kapı ve bekleme kilidi geçerlidir.
     kare_t: kararın verildiği karenin zamanı (eski görüntü kontrolü). Döner: {"durum", "neden", ...}."""
     a = ayar()
     kayit = {"zaman": datetime.now().isoformat(timespec="milliseconds"), "kapi": kapi, "isim": isim,
              "skor": skor, "guven": guven, "mod": a["mod"], "kaynak": kaynak}
+    if kullanici:
+        kayit["kullanici"] = str(kullanici)[:32]         # elle açan arayüz kullanıcısı
     if kapi != KAPI:
         kayit.update(durum="reddedildi", neden="izinsiz kapı")
     elif not sistem_acik():
         kayit.update(durum="sistem_kapali", neden=_kapali_neden())
     elif not isim and kaynak != "elle":
         kayit.update(durum="reddedildi", neden="kişi tanınmadı")
+    elif kaynak != "elle" and not _ana_kapi_acar():
+        kayit.update(durum="kapali", neden="kameranın çalışma ayarı kapı açmıyor")
     elif kaynak != "elle" and (guven is None or guven < MIN_GUVEN):
         kayit.update(durum="dusuk_guven", neden=f"tanıma zayıf: skor {skor} (kapı eşiği %{MIN_GUVEN})")
     elif kaynak != "elle" and not (k := yetki.karar(isim, yetki.ANA_KAPI))[0]:
         kayit.update(durum=k[1], neden=k[2])
     elif a["mod"] == "kapali":
         kayit.update(durum="kapali", neden="tetik kapalı")
+    elif not HAZIR:
+        kayit.update(durum="kapali", neden="ana kapı bağlı değil (.env KAPI_SISTEMI)")
     else:
         _sira.gonder(kayit, _ana_kapi_ac, gercek=a["mod"] == "aktif", kare_t=kare_t)
     if olay_t:
@@ -222,11 +243,12 @@ def tetikle(isim, skor, kapi=KAPI, olay_t=None, kaynak="otomatik", guven=None, k
 # Elle (her kapı): arayüzdeki onaylı "Aç" düğmesi -> elle_ac. Kilitler:
 #   1. elle_ac yüz tanıma iş parçacıklarından (canli-*, kapi-tetik) çağrılırsa reddeder.
 #   2. Kapı Cihazlar kaydında olmalı ve açık (etkin) olmalı; adres sadece o kayıttan gelir.
-#   3. Kapı başına BEKLEME_SN (başarısız denemeler dahil); her istek tetik.jsonl'a yazılır.
+#   3. ZKTeco kapısında (tur "zkteco") cihazın seri numarası kayıttakiyle aynı olmalı (zkteco.kapi_ac).
+#   4. Kapı başına BEKLEME_SN (başarısız denemeler dahil); her istek tetik.jsonl'a yazılır.
 # Otomatik (sadece "mod": "otomatik" kapılar) -> otomatik_ac. Ek kilitler:
-#   4. Çağıran kamera kayıtta bu kapıya bağlı olmalı (ana kamera ek kapı açamaz, ana kapının yolu tetikle).
-#   5. Kişi tanınmış, güven >= MIN_GUVEN, kişinin bu kapıya yetkisi var (yetki.py), kişi takvimi uygun.
-#   6. Genel kapı modu (Canlı sayfasındaki anahtar) ortak: kapalı -> hiçbiri, deneme -> sadece günlük.
+#   5. Çağıran kamera kayıtta bu kapıya bağlı olmalı (ana kamera ek kapı açamaz, ana kapının yolu tetikle).
+#   6. Kişi tanınmış, güven >= MIN_GUVEN, kişinin bu kapıya yetkisi var (yetki.py), kişi takvimi uygun.
+#   7. Genel kapı modu (Canlı sayfasındaki anahtar) ortak: kapalı -> hiçbiri, deneme -> sadece günlük.
 _ek_sira = {}                    # kapı id -> _Sira
 _OTOMATIK_IPLIKLER = ("canli", "kapi-tetik")
 
@@ -237,21 +259,29 @@ def _ek_bekleme_ve_gonder(k, kayit, gercek=True, kare_t=None):
         kayit.update(durum="sistem_kapali", neden=_kapali_neden())
         return
 
-    _ek_sira.setdefault(k["id"], _Sira()).gonder(kayit, lambda: kapi_http.ac(k["url"], k.get("yontem", "GET")), gercek=gercek, kare_t=kare_t)
+    def komut():
+        import cihazlar
+        if k.get("tur") == "zkteco":
+            import zkteco
+            return zkteco.kapi_ac(*cihazlar.zkteco_ayari(k["id"]), k.get("seri"))
+        return kapi_http.ac(*cihazlar.http_ayari(k))
+    _ek_sira.setdefault(k["id"], _Sira()).gonder(kayit, komut, gercek=gercek, kare_t=kare_t)
 
 
-def elle_ac(kapi_id, onay=False):
+def elle_ac(kapi_id, onay=False, kullanici=None):
     """Arayüzdeki "Aç" düğmesi. kapi_id "ana_kapi" ise ana kapının kendi yolu (mod + bekleme kilitleri) kullanılır."""
     if onay is not True:
         raise ValueError("Onay gerekli.")
     if kapi_id in (None, "", yetki.ANA_KAPI):
-        return tetikle(None, None, kaynak="elle")
+        return tetikle(None, None, kaynak="elle", kullanici=kullanici)
     if threading.current_thread().name.startswith(_OTOMATIK_IPLIKLER):
         raise PermissionError("elle açma yüz tanımadan çağrılamaz")
     import cihazlar
     k = cihazlar.kapi_bul(kapi_id)
     kayit = {"zaman": datetime.now().isoformat(timespec="milliseconds"), "kapi": k["ad"] if k else str(kapi_id)[:40],
              "kapi_id": str(kapi_id)[:40], "isim": None, "skor": None, "mod": "elle", "kaynak": "elle"}
+    if kullanici:
+        kayit["kullanici"] = str(kullanici)[:32]
     if k is None:
         kayit.update(durum="reddedildi", neden="kapı kayıtlı değil")
     elif not k.get("etkin"):
@@ -275,6 +305,8 @@ def otomatik_ac(kapi_id, kamera_id, isim, skor, guven=None, olay_t=None, kare_t=
         kayit.update(durum="reddedildi", neden="kapı kayıtlı değil")
     elif kam is None or kam.get("ana") or kam.get("kapi") != k["id"]:
         kayit.update(durum="reddedildi", neden="kamera bu kapıya bağlı değil")
+    elif cihazlar.calisma(kam) != "kapi":
+        kayit.update(durum="kapali", neden="kameranın çalışma ayarı kapı açmıyor")
     elif k.get("mod") != "otomatik":
         kayit.update(durum="reddedildi", neden="kapı sadece elle açılır")
     elif not k.get("etkin") or not kam.get("etkin"):

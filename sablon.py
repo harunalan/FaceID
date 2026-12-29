@@ -7,6 +7,8 @@ Her kişi için:
   karantina : kesin tanınan yeni geçiş önce burada SABLON_KARANTINA_SAAT bekler; bu sürede "yanlış/kayıtsız"
               işaretlenirse hiç kullanılmadan düşer. Süre dolunca güncel havuza (yer varsa) ya da aday kuyruğuna geçer.
   aday      : güncel havuz doluyken bekleyen yeni örnekler (en yeni SABLON_ADAY_MAX tutulur).
+  arsiv     : aday kuyruğundan taşan eski örnekler. Tanımada kullanılmaz ama imzası SİLİNMEZ (kullanıcı:
+              kayıtlı kişinin yüz imzası kendiliğinden asla silinmez; yalnız yönetici kişiyi silince ya da işareti düzeltince).
 
 Yabancı yüz ayıklama: takip, arka arkaya yürüyen iki kişinin yüzünü aynı geçişe karıştırabilir. Kullanıcının
 onayladığı geçişten uyumsuz yüzler ayıklanır (temiz). Kendiliğinden öğrenilecek geçişte TEK uyumsuz yüz bile varsa o geçiş hiç
@@ -64,13 +66,27 @@ def _yaz(yol, d):
     t.replace(yol)
 
 
+def _kati_oku(yol, yoksa):
+    """Dosya yoksa 'yoksa'; var ama okunamıyorsa HATA verir (boş sayılırsa kayıtlı kişilerin imzaları silinirdi)."""
+    try:
+        d = json.loads(yol.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return yoksa
+    if not isinstance(d, dict):
+        raise ValueError(f"{yol} bozuk")
+    return d
+
+
 def sakli_oku():
     """{olay id: en az bilgi} : giriş kaydı silinmiş ama şablonda kullanılan canlı örnekler."""
-    try:
-        d = json.loads(ORNEKLER.read_text(encoding="utf-8"))
-        return d if isinstance(d, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    with _kilit:
+        return _kati_oku(ORNEKLER, {})
+
+
+def kayitli_kisiler():
+    """Kayıtlı kişi adları; dosya okunamıyorsa hata (kimse kayıtlı değil sanılıp imzalar silinmesin)."""
+    import birlestir
+    return {k["isim"] for k in _kati_oku(birlestir.KISILER, {"kisiler": []})["kisiler"]}
 
 
 def sakli_yaz(d):
@@ -79,10 +95,7 @@ def sakli_yaz(d):
 
 
 def _oku():
-    try:
-        return json.loads(HAVUZ.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {"surum": 1, "kisiler": {}, "tarihce": []}
+    return _kati_oku(HAVUZ, {"surum": 1, "kisiler": {}, "tarihce": []})
 
 
 def _skor(a, b):
@@ -128,8 +141,9 @@ def _farkli_sec(adaylar, n, mevcut=()):
 
 
 # ------------------------------------------------------------------ veri kaynakları
-def _kaynaklar(onb, etiket, olaylar, kisiler):
-    """Döner: (E: ref->imza matrisi, onayli: kişi->[(ref, t)], kesin: kişi->[(ref, t)])"""
+def _kaynaklar(onb, etiket, olaylar, kisiler, arsiv=()):
+    """Döner: (E: ref->imza matrisi, onayli: kişi->[(ref, t)], kesin: kişi->[(ref, t)])
+    arsiv: imzası diskte duran ama tanımada kullanılmayan canlı ref'ler; okunmaz, E'de None olur."""
     import canli                                    # döngüsel içe aktarmayı önle
     E, onayli, kesin = {}, {}, {}
     ids = {o["id"] for o in olaylar}
@@ -148,13 +162,13 @@ def _kaynaklar(onb, etiket, olaylar, kisiler):
         ad_onay = o.get("gercek") or (o.get("isim") if o.get("kontrol") == "dogru" else None)
         r = "c:" + o["id"]
         if o.get("kontrol") and ad_onay in kisiler:
-            E[r] = temiz(np.load(f))
+            E[r] = None if r in arsiv else temiz(np.load(f))
             onayli.setdefault(ad_onay, []).append((r, o["t"]))
         elif (not o.get("kontrol") and o.get("isim") in kisiler and canli.guven(o.get("skor")) >= MIN_GUVEN
               and o.get("yuz_sayisi", 0) >= MIN_YUZ
               and (o.get("ikinci_skor") is None or o["skor"] - o["ikinci_skor"] >= MIN_FARK)):
-            e = np.load(f)
-            if len(temiz(e)) < len(e):               # içinde başkasının yüzü olabilir: kendiliğinden öğrenme
+            e = None if r in arsiv else np.load(f)
+            if e is not None and len(temiz(e)) < len(e):               # içinde başkasının yüzü olabilir: kendiliğinden öğrenme
                 continue
             E[r] = e
             kesin.setdefault(o["isim"], []).append((r, o["t"]))
@@ -167,7 +181,7 @@ def galeri(onb, etiket, olaylar, kisiler):
     canli._galeri_tazele her 30 sn çağırır. İlk çalışmada havuzu mevcut verilerden kurar."""
     with _kilit:
         d = _oku()
-        E, onayli, kesin = _kaynaklar(onb, etiket, olaylar, kisiler)
+        E, onayli, kesin = _kaynaklar(onb, etiket, olaylar, kisiler, _arsiv_ref(d))
         simdi = time.time()
         degisti = False
         for ad in list(d["kisiler"]):                  # silinen kişi: havuzu da gider
@@ -187,11 +201,12 @@ def galeri(onb, etiket, olaylar, kisiler):
             once = len(h["capa"])
             h["capa"] = [r for r in h["capa"] if r in E and r in ony]           # çapa: yalnızca onaylılar
             degisti |= len(h["capa"]) != once
-            for alan in ("guncel", "aday", "karantina"):
+            h.setdefault("arsiv", [])
+            for alan in ("guncel", "aday", "karantina", "arsiv"):
                 once = len(h[alan])
                 h[alan] = [x for x in h[alan] if gecerli(x["ref"])]
                 degisti |= len(h[alan]) != once
-            var = set(h["capa"]) | {x["ref"] for a in ("guncel", "aday", "karantina") for x in h[a]}
+            var = set(h["capa"]) | {x["ref"] for a in ("guncel", "aday", "karantina", "arsiv") for x in h[a]}
             # 2) yeni onaylılar: önce çapaya (çeşitlilikle), sığmayan güncel/aday'a
             yeni_ony = [(r, E[r]) for r in ony if r not in var]
             if yeni_ony:
@@ -236,9 +251,11 @@ def galeri(onb, etiket, olaylar, kisiler):
                     h["guncel"] += [x for x in h["aday"] if x["ref"] in sec]
                     h["aday"] = [x for x in h["aday"] if x["ref"] not in sec]
                     degisti = True
-            # 5) aday kuyruğu sınırı: en yeniler kalır
+            # 5) aday kuyruğu sınırı: en yeniler kalır, taşan arşive geçer (imzası silinmez)
             if len(h["aday"]) > ADAY_MAX:
-                h["aday"] = sorted(h["aday"], key=lambda x: -x["t"])[:ADAY_MAX]
+                sirali = sorted(h["aday"], key=lambda x: -x["t"])
+                h["aday"] = sirali[:ADAY_MAX]
+                h["arsiv"] += sirali[ADAY_MAX:]
                 degisti = True
         if degisti:
             _yaz(HAVUZ, d)
@@ -250,19 +267,49 @@ def galeri(onb, etiket, olaylar, kisiler):
         return sonuc
 
 
-def korunan():
-    """30 gün temizliğinde silinmeyecek canlı geçiş kimlikleri (havuzlardaki tüm canlı örnekler)."""
-    d = _oku()
-    k = set()
-    for h in d["kisiler"].values():
-        for r in h["capa"] + [x["ref"] for a in ("guncel", "aday", "karantina") for x in h[a]]:
-            if r.startswith("c:"):
-                k.add(r[2:])
-    return k
+def _arsiv_ref(d):
+    return {x["ref"] for h in d["kisiler"].values() for x in h.get("arsiv", [])}
+
+
+def korunan(olaylar=()):
+    """Temizlikte silinmeyecek canlı geçiş kimlikleri: havuzlardaki tüm canlı örnekler + yöneticinin kayıtlı bir kişiye
+    işaretlediği geçişler (havuza henüz girmemiş olabilir). Havuz ya da kişi listesi okunamıyorsa hata: hiçbir şey silinmez."""
+    with _kilit:
+        if not HAVUZ.exists():
+            raise FileNotFoundError(HAVUZ)
+        d = _oku()
+        kayitli = kayitli_kisiler()
+        k = set()
+        for h in d["kisiler"].values():
+            for r in h["capa"] + [x["ref"] for a in ("guncel", "aday", "karantina", "arsiv") for x in h.get(a, [])]:
+                if r.startswith("c:"):
+                    k.add(r[2:])
+        for o in list(olaylar) + list(sakli_oku().values()):
+            if o.get("kontrol") and (o.get("gercek") or (o.get("isim") if o["kontrol"] == "dogru" else None)) in kayitli:
+                k.add(o["id"])
+        return k
+
+
+def adlandir(eski, yeni):
+    """Kişinin adı değişti: havuzu ve saklı örnekleri yeni ada taşınır (yoksa imzaları sahipsiz kalıp silinirdi)."""
+    with _kilit:
+        d = _oku()
+        if eski in d["kisiler"]:
+            d["kisiler"][yeni] = d["kisiler"].pop(eski)
+            _yaz(HAVUZ, d)
+        s = sakli_oku()
+        degisen = [(o, a) for o in s.values() for a in ("isim", "gercek") if o.get(a) == eski]
+        for o, a in degisen:
+            o[a] = yeni
+        if degisen:
+            sakli_yaz(s)
 
 
 def ozet(isim):
-    d = _oku()
+    try:
+        d = _oku()
+    except (OSError, ValueError):
+        return None
     h = d["kisiler"].get(isim)
     if not h:
         return None
@@ -282,7 +329,7 @@ def aylik_bakim(onb, etiket, olaylar, kisiler, simdi=None, zorla_kisi=None):
     ay = f"{simdi_dt:%Y-%m}"
     with _kilit:
         d = _oku()
-        E, _, _ = _kaynaklar(onb, etiket, olaylar, kisiler)
+        E, _, _ = _kaynaklar(onb, etiket, olaylar, kisiler, _arsiv_ref(d))
         rapor = []
         for ad, h in d["kisiler"].items():
             if zorla_kisi != ad and (simdi_dt.day != h["gun"] or h.get("son_tur") == ay):
@@ -308,7 +355,7 @@ def aylik_bakim(onb, etiket, olaylar, kisiler, simdi=None, zorla_kisi=None):
                                   [_ort(E[r]) for r in h["capa"]] + [_ort(E[x["ref"]]) for x in kalan])
             yeni = kalan + [x for x in adaylar if x["ref"] in secilen]
             # sağlık kontrolü: kişinin son 14 günlük geçişleri eski ve yeni galeriyle
-            test = [r for r, x in E.items() if r.startswith("c:") and r not in {y["ref"] for y in yeni} | set(h["capa"])
+            test = [r for r, x in E.items() if x is not None and r.startswith("c:") and r not in {y["ref"] for y in yeni} | set(h["capa"])
                     and _olay_t(olaylar, r) >= simdi_dt.timestamp() - 14 * 86400 and _olay_kisi(olaylar, r) == ad]
             eski_gal = [E[r] for r in h["capa"]] + [E[x["ref"]] for x in guncel]
             yeni_gal = [E[r] for r in h["capa"]] + [E[x["ref"]] for x in yeni]

@@ -37,13 +37,13 @@ $envYol = Join-Path $PSScriptRoot '.env'
 if (-not (Test-Path $envYol)) { Copy-Item .env.ornek $envYol; Write-Output '.env olusturuldu' }
 $metin = [IO.File]::ReadAllText($envYol, $utf8)
 if ($metin -notmatch '(?m)^KAMERA_KAYNAK=[ \t]*\S') {
-    Write-Output 'Kamera adresi. Ornekler:'
-    Write-Output '  IP kamera : rtsp://kullanici:sifre@192.168.1.20:554/stream1'
-    Write-Output '  USB kamera: usb:0'
-    $k = (Read-Host 'Kamera adresi').Trim()
-    if (-not $k) { throw '.env dosyasinda KAMERA_KAYNAK bos. Doldurup tekrar calistirin.' }
-    $metin = [regex]::Replace($metin, '(?m)^KAMERA_KAYNAK=[^\r\n]*', { param($m) "KAMERA_KAYNAK=$k" })
-    [IO.File]::WriteAllText($envYol, $metin, $utf8)
+    Write-Output 'IP kamera ve Luxriot kurulumdan sonra arayuzden baglanir (Cihazlar): simdi bos birakip Enter basin.'
+    Write-Output 'USB kamera icin usb:0, MJPEG yayini icin http://... yazin.'
+    $k = (Read-Host 'Kamera (bos: arayuzden)').Trim()
+    if ($k) {
+        $metin = [regex]::Replace($metin, '(?m)^KAMERA_KAYNAK=[^\r\n]*', { param($m) "KAMERA_KAYNAK=$k" })
+        [IO.File]::WriteAllText($envYol, $metin, $utf8)
+    }
 }
 
 Adim 'Ayar ve kamera denemesi'

@@ -37,19 +37,17 @@ def _ag_kontrol():
 
 
 def _luxriot_kontrol():
-    if kamera.tur(kamera.ana()) == "luxriot":
+    if ayarlar.al("LUXRIOT_KAMERA") or kamera.ana().startswith("luxriot:"):
         for ad in ("LUXRIOT_URL", "LUXRIOT_USER", "LUXRIOT_PASS"):
             ayarlar.al(ad, zorunlu=True)
 
 
 def main():
     hata = []
-    if not ayarlar.ENV.exists():
-        hata.append(".env dosyası yok (.env.ornek'i .env olarak kopyalayıp doldurun)")
-    for f in (kamera.ana, _luxriot_kontrol, ayarlar.cizgi, lambda: ayarlar.saat("FACEID_CALISMA_BASLA"),
-              lambda: ayarlar.saat("FACEID_CALISMA_BITIS"), lambda: ayarlar.tamsayi("FACEID_PORT"),
-              lambda: ayarlar.tamsayi("FACEID_OTURUM_SAAT"), lambda: ayarlar.tamsayi("FACEID_BOSTA_DAKIKA"),
-              _ag_kontrol, _saklama_kontrol):
+    for f in (kamera.ana, _luxriot_kontrol, ayarlar.cizgi, lambda: ayarlar.saat("FACEID_CALISMA_BASLA"), lambda: ayarlar.saat("FACEID_CALISMA_BITIS"),
+              lambda: ayarlar.tamsayi("FACEID_PORT"),
+              lambda: ayarlar.tamsayi("FACEID_OTURUM_SAAT"), lambda: ayarlar.tamsayi("FACEID_BOSTA_DAKIKA"), _ag_kontrol,
+              _saklama_kontrol):
         try:
             f()
         except ValueError as x:
@@ -61,7 +59,10 @@ def main():
         try:
             import kapi
             print(f"Kapı: {kapi.KAPI} ({kapi.aciklama()}), en az %{kapi.MIN_GUVEN} güven, {kapi.BEKLEME_SN:g} sn bekleme")
-            print(f"Kamera: {kamera.goster(kamera.ana())}")
+            import cihazlar
+            ana = cihazlar.ana_kamera()
+            print("Kamera: " + {"adres": lambda: kamera.goster(kamera.ana()), "yok": lambda: "henüz bağlanmadı (arayüz > Cihazlar)",
+                                "luxriot": lambda: "Luxriot " + ana["luxriot"]}.get(ana["kaynak"], lambda: "IP kamera (arayüzden bağlandı)")())
         except Exception as x:          # noqa: BLE001
             hata.append(f"kapı ayarı: {x}")
     print(f"Arayüz: http://127.0.0.1:{ayarlar.al('FACEID_PORT')}/  | çalışma saatleri "
@@ -69,14 +70,24 @@ def main():
 
     if "--ag" in sys.argv and not hata:
         try:
-            cap = kamera.ac(kamera.ana())
-            try:
-                ok, kare = cap.read()
-            finally:
-                cap.release()
-            if not ok:
-                raise ConnectionError("bağlanıldı ama görüntü gelmedi")
-            print(f"Kameradan görüntü alındı ({kare.shape[1]}x{kare.shape[0]})")
+            if ana["kaynak"] == "adres":
+                cap = kamera.ac(kamera.ana())
+                try:
+                    ok, kare = cap.read()
+                finally:
+                    cap.release()
+                if not ok:
+                    raise ConnectionError("bağlanıldı ama görüntü gelmedi")
+                print(f"Kameradan görüntü alındı ({kare.shape[1]}x{kare.shape[0]})")
+            elif ana["kaynak"] in ("rtsp", "hibrit"):
+                import cv2
+                import rtsp
+                rtsp.tek_kare(cv2, cihazlar.rtsp_ayari(cihazlar.ANA))
+                print("Kameradan görüntü alındı")
+            elif ana["kaynak"] == "luxriot":
+                import canli
+                canli.tek_kare(ana["luxriot"])
+                print("Luxriot'tan görüntü alındı")
         except Exception as x:          # noqa: BLE001
             hata.append(f"kamera: {x}")
         if kapi.SISTEM == "http":

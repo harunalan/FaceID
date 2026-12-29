@@ -37,6 +37,7 @@ class Model:
             so = ort.SessionOptions()
             so.intra_op_num_threads = IS_PARCACIGI
             so.inter_op_num_threads = 1
+            so.add_session_config_entry("session.force_spinning_stop", "1")   # iş bitince çekirdekler boşa dönmesin: aynı hız, ~%25 az işlemci
             so.log_severity_level = 3            # AuraFace toplu çıktı boyu uyarısı (1x512 bildirilmiş, 2x512 dönüyor) zararsız
             self._s = ort.InferenceSession(self.yol, so, providers=["CPUExecutionProvider"])
             self._ad = self._s.get_inputs()[0].name

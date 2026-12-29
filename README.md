@@ -3,15 +3,17 @@
 Kameradan geçen kişileri tanıyan, geçişleri kaydeden ve istenirse yetkili kişi için kapıyı açan yerel sistem.
 Bulut kullanmaz: görüntüler, yüzler ve kayıtlar yalnız kurulu olduğu bilgisayarda durur.
 
-*FaceID is a self-hosted face-recognition access system for Windows (RTSP/USB cameras, HTTP door relays). The interface is in Turkish.*
+*FaceID is a self-hosted face-recognition access system for Windows (RTSP/USB cameras, HTTP door relays, ZKTeco panels). The interface is in Turkish.*
 
 ## Özellikler
 
-- **Kamera:** IP kamera ve NVR (RTSP), MJPEG, USB kamera, Luxriot EVO; ana kameraya ek 8 kameraya kadar
+- **Kamera:** IP kamera ve NVR (RTSP), Luxriot EVO ya da ikisi birden (biri kesilirse diğeri); USB ve MJPEG; ana kameraya ek 8 kameraya kadar
 - **Tanıma:** kişi bulma, takip, çizgi geçişi ve yüz tanıma; ekran kartı gerekmez
-- **Kapı:** HTTP isteği alan her röle (Shelly, ESP32, Home Assistant ...). Kapı bağlamadan yalnız kayıt için de kullanılır
-- **Yetki:** kişi × kapı yetkisi, erişim grupları, gün ve saat takvimi
-- **Yönetim ekranı:** canlı görüntü, geçiş kayıtları, kişiler, cihazlar, yönetici hesapları
+- **Kapı:** HTTP isteği alan her röle (Shelly, ESP32, Home Assistant ...) ve ZKTeco geçiş panelleri (TCP 4370). Kapı bağlamadan yalnız kayıt için de kullanılır
+- **Yetki:** kişi × kapı yetkisi, departmanlar, kapı bazlı gün ve saatler, misafir için tarih aralığı
+- **Kullanıcılar:** yönetici ve standart hesap; standart kullanıcı yalnız atanan kameraları izler, atanan kapıları açar
+- **Güvenlik:** kamera ve kapı bilgileri şifreli saklanır (Windows DPAPI); hatalı girişte hesap kilidi, ağ erişiminde zorunlu HTTPS
+- **Yönetim ekranı:** canlı ve çoklu görüntü, geçiş kayıtları, kişiler, cihazlar, içinde Türkçe sistem rehberi
 
 ## Gerekenler
 
@@ -29,21 +31,16 @@ Bulut kullanmaz: görüntüler, yüzler ve kayıtlar yalnız kurulu olduğu bilg
    powershell -ExecutionPolicy Bypass -File kurulum.ps1
    ```
 
-   Betik paketleri ve modelleri kurar, kamera adresini sorar, kamerayı dener, ilk yönetici hesabını oluşturur ve
-   sistemi başlatır. Bilgisayar açıldığında kendiliğinden başlaması istenmiyorsa sonuna `-GorevYok` ekleyin.
+   Betik paketleri ve modelleri kurar, ilk yönetici hesabını oluşturur ve sistemi başlatır. Bilgisayar açıldığında kendiliğinden başlaması istenmiyorsa sonuna `-GorevYok` ekleyin.
 3. Tarayıcıda <http://127.0.0.1:8770/> adresini açıp yönetici hesabıyla girin.
 
-### Kamera adresi
+### Kamerayı bağlama
 
-| Kamera | `.env` içindeki `KAMERA_KAYNAK` |
-|---|---|
-| IP kamera / NVR | `rtsp://kullanici:sifre@192.168.1.20:554/stream1` (yol markaya göre değişir) |
-| USB kamera | `usb:0` |
-| MJPEG | `http://192.168.1.30:8081/video` |
-| Luxriot EVO | `luxriot:12` ve `LUXRIOT_URL`, `LUXRIOT_USER`, `LUXRIOT_PASS` |
-| Video ile deneme | `dosya:C:/video/deneme.mp4` |
+- **IP kamera:** Cihazlar sayfasında **Kamerayı bağla**; IP adresini, kullanıcı adını ve şifreyi yazın. Yayın adresi kendiliğinden bulunur.
+- **Luxriot EVO:** önce Cihazlar > Luxriot sunucusu, sonra kamerayı listeden seçin. IP ile birlikte bağlanırsa biri kesilince diğeri sürer.
+- **USB kamera, MJPEG ya da deneme videosu:** `.env` dosyasında `KAMERA_KAYNAK` (`usb:0`, `http://192.168.1.30:8081/video`, `dosya:C:/video/deneme.mp4`).
 
-"Kayıt izle" sayfası yalnız Luxriot kamerasında görünür. Tüm ayarların açıklaması [.env.ornek](.env.ornek) dosyasındadır.
+Sürekli kayıt izleme yalnız Luxriot kameralarında vardır. Tüm ayarların açıklaması [.env.ornek](.env.ornek) dosyasındadır.
 `.env` değişince sistemi yeniden başlatın: `powershell -ExecutionPolicy Bypass -File baslat.ps1`
 
 ## İlk kullanım
@@ -65,7 +62,7 @@ KAPI_HTTP_URL=http://192.168.1.50/relay/0?turn=on
 
 Rölenin ne kadar çekili kalacağını (ör. 1 sn) rölenin kendi ayarından verin. Sistem **Deneme** modunda başlar: kararlar
 kaydedilir, kapı açılmaz. Kişilere Yetkiler sayfasından izin verin, kapının başında deneyin, sonra Canlı sayfasından
-**Aktif** yapın. Diğer kapılar Cihazlar sayfasından eklenir.
+**Aktif** yapın. Diğer kapılar (HTTP rölesi ya da ZKTeco) Cihazlar sayfasından eklenir.
 
 Kapının otomatik açılması için: kişi yeterince emin tanınmalı, o kapıya yetkisi olmalı, saat uygun olmalı ve son
 komuttan 5 sn geçmiş olmalı. Ayar dosyası bozuksa ya da görüntü 2 sn'den eskiyse kapı açılmaz.

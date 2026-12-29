@@ -15,22 +15,16 @@ from pathlib import Path
 
 import cv2
 
-from arsiv import Arsiv, KAMERA
+from arsiv import Arsiv
 
 GENISLIK = 1280
 MAX_FPS = 25            # tarayıcıya en fazla bu kadar kare/sn gönderilir (hızlı sarmada kare atlanır)
 _oturumlar = {}         # oturum -> {"ms": şu anki kare zamanı, "nesil": int, "durum": str}
 _kilit = threading.Lock()
-_arsiv = None
 
 
-def _a():
-    global _arsiv
-    if not KAMERA:
-        raise OSError("Kayıt izleme yalnız Luxriot kamerasında var")
-    if _arsiv is None:
-        _arsiv = Arsiv()
-    return _arsiv
+def baglanti_yenile():
+    """Luxriot bilgileri değişti: her izleme zaten güncel bilgilerle bağlanır (galeri.py çağırır)."""
 
 
 def konum(oturum):
@@ -38,10 +32,8 @@ def konum(oturum):
         return dict(_oturumlar.get(oturum) or {"ms": None, "durum": "yok"})
 
 
-def _indirici(t_ms, kuyruk, dur):
+def _indirici(t_ms, kuyruk, dur, kamera=None):
     """Arka planda sıradaki parçaları indirir (oynatmadan ~10 kat hızlı, en fazla 3 parça önde)."""
-    a = _a()
-    acici = a._acici()
     t = t_ms
 
     def koy(x):
@@ -52,10 +44,12 @@ def _indirici(t_ms, kuyruk, dur):
             except queue.Full:
                 pass
     try:
+        a = Arsiv(kamera=kamera)
+        acici = a._acici()
         while not dur.is_set():
-            p = a.parca(acici, t)
+            p = a.parca(acici, t, kamera)
             if p is None or p[2] <= t:
-                s = a.sonraki_kare(acici, t)
+                s = a.sonraki_kare(acici, t, kamera)
                 if s is None or s <= t:
                     koy(("son", None))
                     return
@@ -83,8 +77,8 @@ def _yaz(wfile, kare, ms, hiz, not_=None):
     wfile.flush()
 
 
-def akis(wfile, oturum, t_ms, hiz=1.0, tek=False):
-    """t_ms anından başlayarak `hiz` hızında oynatır. tek=True: sadece o anın tek karesi (duraklatılmış görünüm).
+def akis(wfile, oturum, t_ms, hiz=1.0, tek=False, kamera=None):
+    """kamera: Luxriot kamera numarası (verilmezse ana kamera). t_ms anından başlayarak `hiz` hızında oynatır. tek=True: sadece o anın tek karesi (duraklatılmış görünüm).
     Aynı oturumla yeni bir istek gelirse eskisi kendiliğinden biter."""
     hiz = min(max(float(hiz), 0.25), 16.0)
     with _kilit:
@@ -103,7 +97,7 @@ def akis(wfile, oturum, t_ms, hiz=1.0, tek=False):
                 _oturumlar[oturum].update(k)
 
     kuyruk, dur = queue.Queue(maxsize=3), threading.Event()
-    threading.Thread(target=_indirici, args=(t_ms, kuyruk, dur), daemon=True).start()
+    threading.Thread(target=_indirici, args=(t_ms, kuyruk, dur, kamera), daemon=True).start()
     fd, gecici_ad = tempfile.mkstemp(prefix="faceid_oynat_", suffix=".mp4")
     os.close(fd)
     gecici = Path(gecici_ad)

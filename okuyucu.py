@@ -6,12 +6,19 @@ açıkken hazırlanır, canlıya yetişince ona geçilir (kare kaybı yok).
 
 Ana işlem (Okuyucu sınıfı) bu dosyayı ayrı python işlemi olarak başlatır. En yeni kare paylaşılan bellekte;
 günlük/ölçüm satırları stdout'tan JSON. Ana işlem kapanırsa (stdin kapanır) okuyucu da kendiliğinden kapanır.
-Kaynak adresi (şifre içerebilir) komut satırında görünmesin diye ortam değişkeniyle verilir.
+Kamera adresi ve şifresi komut satırında görünmez; okuyucu kayıttan kendisi okur.
 
-Luxriot: canlı yayın yalnız H.264'te açılır. FACEID_KAYNAK=otomatik iken canlı yayın CANLI_DENEME kez üst üste
-açılamazsa arşivden canlıya yakın okumaya geçilir (H.265'te de çalışır); CANLI_KONTROL_SN'de bir canlı yayın denenir.
+Kaynak (.env FACEID_KAYNAK): Luxriot canlı yayını yalnız H.264'te veriyor; kamera H.265'e alınınca (ya da
+Luxriot'un canlı yayın bileşeni takılınca) yayın 503 ile açılmıyor. "otomatik" (varsayılan) önce canlı yayını dener;
+CANLI_DENEME kez üst üste açılamazsa ARŞİVDEN CANLIYA YAKIN okumaya geçer: arşivden "şu andan" itibaren kaydedilmiş
+parça sık sık istenir, yeni kareler çözülür ve kayıt anlarına göre eşit aralıkla, sabit kısa bir gecikmeyle (ölçüm:
+~0,3-0,6 sn) paylaşılan belleğe yazılır. Arşiv yolu H.264 ve H.265'te aynı çalışır. Arşiv modundayken CANLI_KONTROL_SN'de
+bir canlı yayın denenir; açılırsa canlıya geri dönülür.
+Bağlantı türü (Cihazlar sayfası; kamera başına): "luxriot" yukarıdaki gibi; "rtsp" yalnız kameradan, Luxriot'a hiç
+bağlanılmaz, kesilince RTSP yeniden denenir; "hibrit": kamera doğrudan RTSP ile okunur (rtsp.py); 2 sn kare gelmezse Luxriot arşivine geçilir, RTSP
+RTSP_KONTROL_SN'de bir arkada denenir ve hazır olunca dönülür. Şifre reddedilirse ana işleme bildirilir ve ayar değişene kadar bir daha denenmez (hesap kilitlenmesin).
 
-    FACEID_OKUYUCU_KAYNAK=<kaynak> python okuyucu.py <paylasilan_bellek_adi>
+    py okuyucu.py <luxriot_kamera ya da ""> <paylasilan_bellek_adi> [kamera_id] [1 = RTSP şifresi reddedilmişti]
 """
 import json
 import os
@@ -33,6 +40,7 @@ GECIS_SN = 0.5                            # bu kadar geride kalınca yeni bağla
 GECIS_ARA_SN = 20.0                       # iki geçiş arasında en az
 DONMA_SN = 5.0                            # bu kadar kare gelmezse bağlantı yenilenir
 CANLI_DENEME = 2                          # otomatik: canlı yayın bu kadar kez üst üste açılamazsa arşive geçilir
+RTSP_KONTROL_SN = 15.0                    # yedekteyken (Luxriot kaydı) RTSP bu aralıkla yeniden denenir
 CANLI_KONTROL_SN = 300.0                  # arşiv modunda canlı yayın bu aralıkla yeniden denenir
 ARSIV_YOKLAMA_SN = 0.25                   # arşivden yeni kayıt isteme aralığı
 GECIKME_MIN, GECIKME_MAX = 0.3, 2.0       # arşiv modunda kareler kayıt anından bu aralıkta sabit gecikmeyle verilir
@@ -42,8 +50,9 @@ GECIKME_MIN, GECIKME_MAX = 0.3, 2.0       # arşiv modunda kareler kayıt anınd
 class Okuyucu:
     """Ana işlemden kullanılır: başlat(), kare(son_sira) -> (sira, kare, cekim_t, geri) | None, mesajlar(), durdur()."""
 
-    def __init__(self, kaynak, ad):
-        self.kaynak, self.ad = kaynak, ad
+    def __init__(self, luxriot, ad, kid="ana"):
+        self.luxriot, self.ad, self.kid = str(luxriot or ""), ad, kid
+        self.sifre_red = False                   # RTSP şifresi reddedildi: yeniden başlatılan okuyucu da denemesin
         self.shm = shared_memory.SharedMemory(name=ad, create=True, size=BOYUT)
         self.bas = np.ndarray((BASLIK,), np.float64, self.shm.buf, 0)
         self.bas[:] = 0
@@ -53,8 +62,9 @@ class Okuyucu:
 
     def baslat(self):
         kok = Path(__file__).resolve().parent
-        self.p = subprocess.Popen([sys.executable, str(kok / "okuyucu.py"), self.shm.name],
-                                  cwd=str(kok), env=dict(os.environ, FACEID_OKUYUCU_KAYNAK=self.kaynak), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        self.p = subprocess.Popen([sys.executable, str(kok / "okuyucu.py"), self.luxriot, self.shm.name,
+                                   self.kid, "1" if self.sifre_red else "0"],
+                                  cwd=str(kok), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         threading.Thread(target=self._dinle, args=(self.p,), daemon=True, name="okuyucu-dinle").start()
 
@@ -293,9 +303,53 @@ class _Arsivden:
             pass
 
 
-def _canli_aciliyor_mu(cv2, luxriot):
+_RTSP = {"yol": None, "hazir": None, "kapali": False, "ayar": None}   # ayar None: ana kamera (.env); kapali: şifre reddedildi, bir daha denenmez (hesap kilitlenmesin)
+
+_KAYNAK_AD = {"rtsp": "RTSP", "adres": "doğrudan"}
+
+
+def _baglan(cv2, arsiv, luxriot, kaynak):
+    """Birincil kaynak: rtsp ise kameradan doğrudan, adres ise .env KAMERA_KAYNAK, değilse Luxriot canlı yayını."""
+    if kaynak == "adres":
+        return _Baglanti(cv2, kamera.ana())
+    if kaynak != "rtsp":
+        return _Baglanti(cv2, f"luxriot:{luxriot}")
+    import rtsp
+    if _RTSP["hazir"] is not None:               # yedekteyken arkada hazırlanan bağlantı
+        b, _RTSP["hazir"] = _RTSP["hazir"], None
+        return b
+    if _RTSP["kapali"]:
+        raise ConnectionError("RTSP şifresi reddedilmişti")
     try:
-        _Baglanti(cv2, f"luxriot:{luxriot}").kapat()
+        if _RTSP["yol"] is None:
+            _RTSP["yol"], codec = rtsp.bul(ayar=_RTSP["ayar"])
+            _yaz(tur="gunluk", metin=f"RTSP adresi bulundu: {_RTSP['yol']} ({codec})")
+        try:
+            return rtsp.Baglanti(cv2, _RTSP["yol"], _RTSP["ayar"])
+        except ConnectionError:
+            _RTSP["yol"] = None                  # şifre/adres değişmiş olabilir: sonraki deneme önce tek sorguyla yoklasın
+            raise
+    except rtsp.SifreHatasi as e:
+        _RTSP["kapali"] = True
+        _yaz(tur="sifre")
+        _yaz(tur="gunluk", metin=f"RTSP: {e}")
+        raise ConnectionError(str(e)) from None
+    except (OSError, ValueError) as e:
+        raise ConnectionError(f"RTSP: {e}") from None
+
+
+def _canli_aciliyor_mu(cv2, arsiv, luxriot, kaynak="otomatik"):
+    try:
+        b = _baglan(cv2, arsiv, luxriot, kaynak)
+        if kaynak == "rtsp":                     # bağlantıyı kapatma: canlıya yetişince ona doğrudan geçilir
+            t0 = time.time()
+            while not b.canlida():
+                b.oku()
+                if time.time() - t0 > 10:
+                    raise TimeoutError
+            _RTSP["hazir"] = b
+        else:
+            b.kapat()
         return True
     except Exception:                            # noqa: BLE001
         return False
@@ -304,7 +358,8 @@ def _canli_aciliyor_mu(cv2, luxriot):
 def _arsivden_calis(cv2, arsiv, luxriot, bitti, yaz, kaynak):
     """Arşiv modu. Döner: "canli" (canlı yayın açıldı, ona dön) | None (kapanıyor). Hata olursa yükseltir."""
     a = _Arsivden(cv2, arsiv, luxriot, bitti)
-    _yaz(tur="gunluk", metin="kamera görüntüsü ARŞİVDEN alınıyor (canlıya yakın; canlı yayın açılmıyor, ör. H.265)")
+    _yaz(tur="kaynak", ad="Luxriot kaydı")
+    _yaz(tur="gunluk", metin="kamera görüntüsü ARŞİVDEN alınıyor (canlıya yakın; " + ("RTSP kesildi)" if kaynak == "rtsp" else "canlı yayın açılmıyor, ör. H.265)"))
     son_kontrol, kontrol, ilk = time.time(), None, True
     sonuc = {}
     try:
@@ -314,10 +369,10 @@ def _arsivden_calis(cv2, arsiv, luxriot, bitti, yaz, kaynak):
                 _yaz(tur="gunluk", metin=f"arşivden ilk kare: {a.geri:.2f} sn geride (hedef gecikme {a.gecikme:.2f} sn)")
                 ilk = False
             yaz(kare, ts, a.geri)
-            if kaynak == "otomatik":
-                if kontrol is None and time.time() - son_kontrol > CANLI_KONTROL_SN:
+            if kaynak in ("otomatik", "rtsp"):
+                if kontrol is None and time.time() - son_kontrol > (RTSP_KONTROL_SN if kaynak == "rtsp" else CANLI_KONTROL_SN):
                     son_kontrol = time.time()
-                    kontrol = threading.Thread(target=lambda: sonuc.__setitem__("ok", _canli_aciliyor_mu(cv2, luxriot)),
+                    kontrol = threading.Thread(target=lambda: sonuc.__setitem__("ok", _canli_aciliyor_mu(cv2, arsiv, luxriot, kaynak)),
                                                daemon=True)
                     kontrol.start()
                 if kontrol is not None and not kontrol.is_alive():
@@ -330,17 +385,29 @@ def _arsivden_calis(cv2, arsiv, luxriot, bitti, yaz, kaynak):
         a.kapat()
 
 
-def _calis(cam, shm_adi):
+def _calis(luxriot, shm_adi, kid="ana", sifre_red=False):
     import ctypes
     import cv2
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import ayarlar
-    tur = kamera.tur(cam)
-    luxriot = kamera.luxriot_no(cam)
-    ag_yayini = tur in ("luxriot", "ag")          # aynı anda ikinci bağlantı açılabilir
+    import cihazlar
+    tur = (cihazlar.kamera_bul(kid) or {}).get("kaynak") or "luxriot"      # rtsp | luxriot | hibrit (Cihazlar sayfası)
     kaynak = (ayarlar.al("FACEID_KAYNAK") or "otomatik").strip().lower()
     if kaynak not in ("otomatik", "canli", "arsiv"):
         kaynak = "otomatik"
+    _RTSP["kapali"] = sifre_red
+    ag_yayini = tur != "adres" or kamera.tur(kamera.ana()) in ("ag", "luxriot")      # aynı anda ikinci bağlantı açılabilir
+    if tur == "adres":
+        kaynak = "adres"
+    elif tur != "luxriot":
+        kaynak = "rtsp"
+        try:
+            _RTSP["ayar"] = cihazlar.rtsp_ayari(kid)
+        except (ValueError, OSError) as e:
+            _RTSP["kapali"] = True
+            _yaz(tur="sifre")
+            _yaz(tur="gunluk", metin=f"RTSP: {e}")
+    yedek = tur in ("luxriot", "hibrit")                         # yalnız RTSP seçiliyse Luxriot'a hiç bağlanılmaz
     cv2.setNumThreads(2)
     try:                                          # ortak sunucuda yayın çözme geride kalmasın
         ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), 0x00008000)  # ABOVE_NORMAL
@@ -351,10 +418,13 @@ def _calis(cam, shm_adi):
     tampon = np.ndarray((GEN * YUK_MAX * 3,), np.uint8, shm.buf, BASLIK * 8)
     bitti = threading.Event()
     threading.Thread(target=lambda: (sys.stdin.read(), bitti.set()), daemon=True).start()   # ana işlem kapanınca
-    arsiv = None
-    if tur == "luxriot":
-        from arsiv import Arsiv
-        arsiv = Arsiv()
+    try:
+        arsiv = Arsiv(kamera=luxriot) if yedek else None
+    except ValueError as e:                       # Luxriot sunucusu silinmiş: hibrit kamera yalnız RTSP ile sürer
+        if tur == "luxriot":
+            raise
+        arsiv, yedek = None, False
+        _yaz(tur="gunluk", metin=f"yedek yok: {e}")
     sira, okunan = int(bas[0]) + (int(bas[0]) % 2), 0
     yeni, yeni_hata, son_gecis = None, [], 0.0
     acilamadi = 0                                # canlı yayın üst üste kaç kez açılamadı
@@ -378,7 +448,7 @@ def _calis(cam, shm_adi):
     def hazirla():                               # yeni bağlantıyı aç ve biriken karelerini tüket (eskisi çalışırken)
         nonlocal yeni
         try:
-            b = _Baglanti(cv2, cam)
+            b = _baglan(cv2, arsiv, luxriot, kaynak)
             t0 = time.time()
             while not bitti.is_set() and not b.canlida():
                 b.oku()
@@ -399,19 +469,26 @@ def _calis(cam, shm_adi):
                 _yaz(tur="gunluk", metin=f"arşivden okuma koptu, yeniden deneniyor: {e!r}")
                 _yaz(tur="kopma")
                 time.sleep(3)
+                if kaynak == "rtsp":              # yedek de çalışmıyor: 15 sn beklemeden doğrudan kamerayı dene
+                    arsiv_modu = False
             continue
         try:
             try:
-                b = _Baglanti(cv2, cam)
-            except ConnectionError:
+                b = _baglan(cv2, arsiv, luxriot, kaynak)
+            except OSError as e:              # Luxriot'un 503 yanıtı (HTTPError) dahil
                 acilamadi += 1
-                if tur == "luxriot" and kaynak == "otomatik" and acilamadi >= CANLI_DENEME:
+                if kaynak == "rtsp" and yedek:
+                    _yaz(tur="gunluk", metin=f"{e}; yedeğe (Luxriot kaydı) geçiliyor")
+                    arsiv_modu = True
+                    continue
+                if kaynak == "otomatik" and acilamadi >= CANLI_DENEME:
                     _yaz(tur="gunluk", metin=f"canlı yayın {acilamadi} kez açılamadı: arşivden canlıya yakın okumaya geçiliyor")
                     arsiv_modu = True
                     continue
                 raise
             acilamadi = 0
-            _yaz(tur="gunluk", metin="kamera yayınına bağlanıldı (ayrı okuyucu işlemi)")
+            _yaz(tur="gunluk", metin=f"kamera yayınına bağlanıldı ({_KAYNAK_AD.get(kaynak, 'Luxriot canlı')})")
+            _yaz(tur="kaynak", ad=_KAYNAK_AD.get(kaynak, "Luxriot canlı"))
             hazirlik = None
             while not bitti.is_set():
                 if yeni is not None:              # kesintisiz geçiş
@@ -437,9 +514,14 @@ def _calis(cam, shm_adi):
                 break
             _yaz(tur="gunluk", metin=f"yayın koptu/dondu, yeniden bağlanılıyor: {e!r}")
             _yaz(tur="kopma")
-            time.sleep(3)
+            _RTSP["yol"] = None                   # yeniden bağlanırken önce tek yetki sorgusu: şifre değiştiyse tek redde durulsun
+            if kaynak == "rtsp" and yedek:        # beklemeden yedeğe geç; RTSP arkada yeniden denenir
+                arsiv_modu = True
+            else:
+                bitti.wait(min(15, 3 * max(1, acilamadi)))
     shm.close()
 
 
 if __name__ == "__main__":
-    _calis(os.environ["FACEID_OKUYUCU_KAYNAK"], sys.argv[1])
+    sys.stdout.reconfigure(encoding="utf-8")      # yoksa Türkçe iletiler cp1254 yazılıp ana işlemde atılıyordu
+    _calis(sys.argv[1], sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "ana", sys.argv[4:5] == ["1"])

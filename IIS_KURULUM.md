@@ -1,57 +1,70 @@
-# FaceID'yi Windows Server IIS altında çalıştırma
+# FaceID'yi Windows Server'da IIS ile çalıştırma
 
-IIS, FaceID'yi (Python) **HttpPlatformHandler** ile kendisi başlatır, çökerse yeniden başlatır ve sunucu açılınca
-(kimse oturum açmasa da) çalıştırır. Alan adı ve HTTPS sertifikası IIS sitesindedir; FaceID yalnızca IIS'in
-ilettiği istekleri sunucunun içinde (127.0.0.1) dinler. Kamera izleme ve otomatik kapı, sayfa açık olmasa da çalışır.
+Hazır klasör (`FaceID_IIS`) kendi kendine yeterlidir: Python, paketler, modeller, kişiler, yetkiler ve kullanıcı hesapları
+içindedir. FaceID'nin kurulu olduğu bilgisayarda [`paketle.ps1`](paketle.ps1) ile oluşturulur. Sunucuda Python kurmak ya da internete çıkmak gerekmez. Windows Server 2019 veya üstü (64 bit) önerilir.
 
-## Kurulum (bir kez)
+## Kurulum
 
-1. **Klasörü kopyalayın**: bu depoyu sunucuya indirin, ör. `C:\inetpub\FaceID`.
-   Kullanıcı klasörü (Masaüstü, Belgeler) yerine böyle bir yol önerilir.
-2. **Python 3.11** kurulu olmalı: python.org → Windows installer → **"Install for all users"** işaretli.
-3. **IIS Manager → Sites → Add Website**
-   - *Site name*: ör. `FaceID`
-   - *Physical path*: kopyaladığınız klasör (`C:\inetpub\FaceID`)
-   - *Binding*: `https`, port `443`, *Host name*: `faceid.example.com`, *SSL certificate*: alan adının sertifikası
-     (https önerilir; `http` / 80 de çalışır ama şifre ve oturum ağda açık gider)
-4. Klasördeki **`iis_kurulum.ps1`** dosyasına sağ tık → **PowerShell ile çalıştır** (yönetici onayı ister).
-   - `.env` yoksa oluşturur ve durur: `.env` dosyasını doldurun (kamera adresi, kapı) ve betiği tekrar çalıştırın.
-5. İlk yönetici (bir kez, sunucuda, klasörde açılan PowerShell'de):
-   ```
-   .venv\Scripts\python.exe yonetici.py ekle <ad>
-   ```
-   Tarayıcıda `https://faceid.example.com/` → bu kullanıcıyla giriş.
+1. **Kopyala:** `FaceID_IIS` klasörünü sunucuya kopyalayın, ör. `C:\inetpub\FaceID`. Kullanıcı klasörü (Masaüstü, Belgeler)
+   ya da ağ klasörü olmasın.
+2. **New site:** IIS Manager → Sites → *Add Website*
 
-## iis_kurulum.ps1 ne yapar
+   | Alan | Değer |
+   |---|---|
+   | Site name | `faceid.example.com` |
+   | Physical path | kopyaladığınız klasör |
+   | Binding | `https`, port `443` |
+   | Host name | `faceid.example.com` |
+   | SSL certificate | bu adı kapsayan şirket sertifikası (ör. `*.example.com`) |
+
+3. **`KURULUM.cmd`** dosyasına çift tıklayın ve yönetici onayını verin. Yalnız bir kez gerekir. "KURULUM BITTI" yazınca site hazırdır.
+
+IIS sunucuda hiç yoksa önce `KURULUM.cmd` çalıştırın: IIS'i kurar, 2. adımı yapmanızı bekler ve kendisi devam eder.
+
+**Neden bir kez KURULUM.cmd?** IIS, Python programı çalıştırmayı kendiliğinden bilmez; bunun için gereken Microsoft eklentisi,
+Windows bileşeni ve klasör izinleri sunucunun kendisine kurulur, klasörle birlikte kopyalanamaz.
+
+## Kurulumdan sonra
+
+1. **Eski bilgisayardaki FaceID'yi kapatın.** İkisi birlikte çalışırsa kapı iki kez açılır.
+2. `https://faceid.example.com/` adresini açın; bugünkü kullanıcı adı ve şifrenizle girin.
+3. **Cihazlar** sayfasından kamera ve (varsa) Luxriot bilgilerini bir kez yazın; eklenen kapıları silip yeniden ekleyin.
+   Ana kapı kullanılıyorsa `KAPI_*` satırlarını sunucudaki klasörde `.env` dosyasına yazın ve havuzu *Recycle* edin.
+   Cihaz şifreleri Windows korumasıyla yalnız kaydedildiği bilgisayarda çözülür, bu yüzden taşınmaz.
+4. Kapı modu **DENEME** başlar. Görüntüyü görüp deneme yaptıktan sonra Aktif'e geçin.
+
+Ağ tarafında gerekenler: `faceid.example.com` adının DNS'te sunucuyu göstermesi; sunucunun kameralara, kapı cihazlarına ve
+(varsa) Luxriot'a ulaşabilmesi.
+
+## KURULUM.cmd ne yapar
 
 | Adım | Ayrıntı |
 |---|---|
 | IIS özellikleri | Web Server, Application Initialization, Request Filtering (yoksa kurar) |
-| HttpPlatformHandler | Microsoft'tan indirir (internetsiz sunucuda `kurulum_dosyalari\httpPlatformHandler_amd64.msi` olarak koyun); Microsoft imzası doğrulanır |
-| Python ortamı | `.venv` + paketler (`requirements.txt`) ve modeller. Başka bilgisayardan kopyalanmış `.venv` yeniden kurulur |
-| .env | Sitenin alan adını (Bindings → Host name) `FACEID_ADRES`'e yazar; `kontrol.py --ag` ile kamera bağlantısını doğrular |
-| Uygulama havuzu | No Managed Code, **AlwaysRunning**, boşta kapanma **yok** (Idle Timeout 0), zamanlı geri dönüşüm **yok**, eski/yeni süreç **üst üste binmez**, Preload açık. Havuz başka sitelerle ortaksa FaceID'ye özel havuz açar |
-| İzinler | Havuz kimliğine (`IIS AppPool\<havuz>`): klasör okuma, `data` ve `guvenlik` yazma, Python klasörü okuma |
-| Eski yöntem | Bu klasöre ait "FaceID Bekci" görevini kapatır, `baslat.ps1` ile açılmış kopyayı durdurur |
-| Doğrulama | Havuzu yeniden başlatır, `/api/saglik` yanıt verene kadar bekler (ilk açılış 1-2 dk) |
+| Media Foundation | Görüntü kitaplığı bunsuz açılmaz (yoksa kurar; sunucuyu yeniden başlatmak gerekirse söyler) |
+| HttpPlatformHandler | `kurulum_dosyalari` içindeki Microsoft paketi; imzası doğrulanır |
+| https | Sitede https yoksa ve sunucuda bu ada uygun sertifika varsa bağlamayı ekler |
+| Uygulama havuzu | Hep açık, boşta kapanmaz, zamanlı yeniden başlama yok, iki kopya üst üste binmez. Havuz ortaksa FaceID'ye özel havuz açar |
+| İzinler | Havuzun hesabına klasörü okuma, yalnız `data` ve `guvenlik` klasörlerine yazma |
+| Doğrulama | Siteyi başlatır ve yanıt verene kadar bekler |
 
-Betik tekrar çalıştırılabilir (ayarları yeniden uygular). Çıktısı: `data\log\iis_kurulum.log`.
+Tekrar çalıştırmak zararsızdır. Çıktısı: `data\log\iis_kurulum.log`.
+
+## Sorun olursa
+
+- **Giriş yapılamıyor, "https" uyarısı:** sitede https bağlaması ve sertifika olmalı; şifreler ağda açık gitmesin diye http ile giriş kapalıdır.
+- **500.19 / 502 hatası:** `KURULUM.cmd` çalıştırılmamış ya da yarım kalmıştır; yeniden çalıştırın.
+- **"Bu adres kabul edilmiyor":** sitenin Host name alanı farklıdır; düzeltip `KURULUM.cmd` çalıştırın.
+- **Ayrıntı:** `data\log\iis_*.log`, `data\log\canli_<gün>.log`, Olay Görüntüleyicisi → Uygulama (HttpPlatformHandler).
 
 ## Günlük kullanım
 
-- **Yeniden başlatma**: IIS Manager → Application Pools → FaceID havuzu → *Recycle*.
-  `baslat.ps1` IIS kurulumunda çalışmaz (ikinci kopya kapıyı iki kez açardı); FaceID aynı klasörde ikinci kopyanın
-  başlamasına zaten izin vermez (`data\calisiyor.kilit`).
-- **Güncelleme**: yeni dosyaları kopyalayın, havuzu *Recycle* edin. `requirements.txt` değiştiyse `iis_kurulum.ps1`'i tekrar çalıştırın.
-- **Alan adı değişti / yeni binding**: `iis_kurulum.ps1`'i tekrar çalıştırın (`FACEID_ADRES` güncellenir).
-- **Hata ayrıntısı**: `data\log\iis_*.log` (Python çıktısı), `data\log\canli_<gün>.log`, Olay Görüntüleyicisi → Windows Günlükleri → Uygulama (kaynak: HttpPlatformHandler).
-- **FaceID kısayolu** (`ac.ps1`) IIS kurulumunda sitenin adresini açar.
+- **Yeniden başlatma:** IIS Manager → Application Pools → sitenin havuzu → *Recycle*.
+- **Güncelleme:** değişen program dosyalarını kopyalayın (`data` ve `guvenlik` klasörlerinin üzerine yazmayın), havuzu *Recycle* edin.
+- **Şifre unutulursa (sunucuda):** `python\python.exe yonetici.py sifre <ad>`
+- IIS'in kendi erişim günlükleri (`C:\inetpub\logs\LogFiles`) FaceID'nin 30 günlük temizliğine dahil değildir.
 
-## Notlar
+## Hazır klasörü yeniden oluşturma
 
-- `web.config` tüm istekleri FaceID'ye yönlendirir; IIS klasördeki hiçbir dosyayı (`.env`, `data`, `models`, `guvenlik`)
-  doğrudan sunmaz. Erişim yine yönetici girişiyle korunur (Host ve kaynak kontrolü, CSRF, oturum).
-- Gerçek istemci IP'si (giriş kilidi ve oturum bağlama için) IIS'in eklediği `X-Forwarded-For`'dan alınır.
-- IIS'in kendi erişim günlükleri (`C:\inetpub\logs\LogFiles`) FaceID'nin 30 günlük temizliğine dahil değildir;
-  IIS'te günlük saklama/silme ayarını kurum politikasına göre yapın.
-- IIS kurulumunda `.env`'deki `FACEID_PORT`, `FACEID_DINLE`, `FACEID_TLS_*` kullanılmaz (port ve HTTPS IIS'tedir).
+Eski bilgisayarda, FaceID klasöründe: `powershell -ExecutionPolicy Bypass -File paketle.ps1`
+(geçiş videoları da gelsin istenirse sonuna `-Videolu`). Taşımadan hemen önce çalıştırın ki son kayıtlar da gelsin.
