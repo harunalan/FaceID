@@ -6,7 +6,7 @@
 # KLASORE GIRMEZ: .env ve cihaz sifreleri (yalniz bu bilgisayarda cozulur), data\eski (yedekler), data\log,
 # kapi gunlugu ve kapi modu (sunucuda DENEME modunda baslar).
 # DIKKAT: yuz fotograflari, yuz imzalari (biyometrik veri) ve kullanici hesaplari icerir; KVKK geregi guvenli yoldan tasiyin.
-param([switch]$Videolu, [string]$Hedef = '')
+param([switch]$Videolu, [string]$Hedef = '', [switch]$VeriYok)      # -VeriYok: yalniz program ve Python (tasima_paketi.ps1 kullanir)
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 $kok = if ($Hedef) { $Hedef } else { Join-Path (Split-Path $PSScriptRoot -Parent) 'FaceID_IIS' }
@@ -48,6 +48,7 @@ Get-ChildItem $paket -Directory -Filter *.dist-info | Where-Object { $_.Name -ma
     ForEach-Object { Kopya $_.FullName "$kok\python\Lib\site-packages\$($_.Name)" }
 
 # ---- veri: kisiler, yuz ornekleri, cihaz listesi, yetkiler, saatler, gecis kayitlari, kullanici hesaplari
+if (-not $VeriYok) {
 foreach ($d in 'data\kayitli', 'data\tani', 'data\canli\imza', 'data\canli\yuz') { Kopya $d "$kok\$d" }
 if ($Videolu) { Kopya 'data\canli\klip' "$kok\data\canli\klip" }
 foreach ($d in 'data\log', 'data\canli', 'data\sablon', 'data\tani', 'data\kayitli', 'guvenlik') { New-Item -ItemType Directory -Force "$kok\$d" | Out-Null }
@@ -57,6 +58,7 @@ foreach ($f in 'cihazlar.json', 'luxriot_sunucular.json', 'yetki.json', 'gruplar
 Get-ChildItem data\sablon -File -Filter *.json -ErrorAction SilentlyContinue | Copy-Item -Destination "$kok\data\sablon"
 Get-ChildItem data\canli -File -Filter *.json -ErrorAction SilentlyContinue | Copy-Item -Destination "$kok\data\canli"
 if (Test-Path guvenlik\yoneticiler.json) { Copy-Item guvenlik\yoneticiler.json "$kok\guvenlik" }      # sifreler degil, geri cevrilemeyen ozetleri
+}
 
 $t = & "$kok\python\python.exe" -s -c "import cv2, numpy, onnxruntime; print('Python ve paketler calisiyor')"
 if ($LASTEXITCODE) { throw 'klasordeki Python calismadi' }

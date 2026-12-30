@@ -70,6 +70,19 @@ komuttan 5 sn geçmiş olmalı. Ayar dosyası bozuksa ya da görüntü 2 sn'den 
 > **Uyarı:** Canlılık denetimi yoktur; fotoğraf ya da ekrandaki bir yüz sistemi yanıltabilir. Yüksek güvenlik gereken
 > kapıda tek başına kullanmayın, kart ya da şifreyle birlikte kullanın. Acil çıkış hiçbir zaman bu sisteme bağlı olmamalı.
 
+## Başka bilgisayara taşıma
+
+Tüm kişiler, geçişler, ayarlar ve kullanıcı hesaplarıyla tek klasör hazırlanır; hedefte Python ya da internet gerekmez.
+
+1. Eski bilgisayarda FaceID klasöründe çalıştırın (eskisini kapatır, yanında `FaceID_KURULUM` klasörünü oluşturur):
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File tasima_paketi.ps1 -EskiyiKapat
+   ```
+2. Klasörün tamamını yeni bilgisayara (Windows 10/11 ya da Server) kopyalayıp **KURULUM** dosyasına çift tıklayın.
+   `C:\FaceID` klasörüne kurulur ve bilgisayar açılınca, oturum açılmasa da başlar.
+3. Çalıştığını görünce `FaceID_KURULUM` klasörünü iki bilgisayardan da silin: yüz verisi ve cihaz şifrelerini açık yazıyla içerir.
+
 ## Güvenlik ve kişisel veri
 
 - Yüz verisi biyometrik veridir. Kullanmadan önce kişileri bilgilendirin ve açık rızalarını alın (KVKK / GDPR).
